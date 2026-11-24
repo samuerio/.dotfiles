@@ -14,15 +14,21 @@ import {
 	getMarkdownTheme,
 	SessionManager,
 	SettingsManager,
+	shouldCompact,
 	type AgentSession,
 	type AgentSessionEvent,
+	type ContextEditEntryDraft,
 	type ExtensionAPI,
 	type ExtensionCommandContext,
 	type ExtensionContext,
+	type InputEventResult,
 	type InlineExtension,
 	type ResourceLoader,
+	type SessionEntry,
 	type ToolDefinition,
 } from "@earendil-works/pi-coding-agent";
+import { AsyncLocalStorage } from "node:async_hooks";
+import { randomUUID } from "node:crypto";
 import { type AssistantMessage, type Message, type ThinkingLevel as AiThinkingLevel } from "@earendil-works/pi-ai";
 import {
 	Container,
@@ -55,19 +61,6 @@ const BTW_SUMMARY_PROMPT =
 	"Summarize this side conversation for handoff into the main conversation. Keep key decisions, findings, risks, and next actions. Output only the summary.";
 
 const BTW_DENY_TEXT = "BTW side questions cannot use tools. Answer directly from the conversation context.";
-
-/** The parent's last outgoing request, captured at the provider boundary: the
- * exact system-prompt string and tool declarations the provider actually saw.
- * The side fork replays these bytes verbatim (forceSystemPrompt + ordered
- * tool definitions), which is more faithful than rebuilding from base options —
- * parent extensions mutate the prompt per-run, so base options alone diverge
- * from the last request. OpenAI-completions/responses payload shape only. */
-type CapturedParentRequest = {
-	system: string;
-	tools: Array<{ name: string; description: string; parameters: unknown }>;
-};
-
-let lastParentRequest: CapturedParentRequest | null = null;
 
 /** Defense in depth: the guard's tool_call handler blocks and terminates first;
  * if a custom tool still reached execution, it fails closed with the denial. */
@@ -974,10 +967,15 @@ export default function (pi: ExtensionAPI) {
 	 */
 	function buildSideSessionManager(ctx: ExtensionCommandContext, model: NonNullable<ExtensionCommandContext["model"]>): SessionManager {
 		const shareSessionId = model.api === "openai-completions" || model.api === "openai-responses";
+		// Orphaned probe entries are dropped from the fork's own seed too: they are
+		// not messages the parent's request ever contained.
+		const entries = ctx.sessionManager
+			.getEntries()
+			.filter((entry) => !orphanProbeEntries.includes(entry.id));
 		const manager = SessionManager.inMemory(
 			ctx.sessionManager.getCwd(),
 			shareSessionId ? { id: ctx.sessionManager.getSessionId() } : {},
-			ctx.sessionManager.getEntries(),
+			entries,
 		);
 		const mainLeafId = ctx.sessionManager.getLeafId();
 		if (mainLeafId) {
@@ -985,13 +983,6 @@ export default function (pi: ExtensionAPI) {
 		}
 		return manager;
 	}
-
-	/** Structured system-prompt inputs, snapshotted at /btw time. Restoring them
-	 * in the child's before_agent_start makes the rebuilt prompt byte-identical
-	 * to the parent's (pi's equivalent of Claude's cache-safe params).
-	 * structuredClone because getSystemPromptOptions() returns the live base
-	 * object and the child must never mutate it. */
-	type PromptOptionsSnapshot = ReturnType<ExtensionCommandContext["getSystemPromptOptions"]>;
 
 	/**
 	 * The inline guard extension, the ONLY extension of the side session: no
@@ -1003,22 +994,15 @@ export default function (pi: ExtensionAPI) {
 	 * extensions' registered tools only reach the request through
 	 * buildSideToolDefinitions' data replication.
 	 */
-	function createBtwGuard(snapshot: PromptOptionsSnapshot, captured: CapturedParentRequest | null): InlineExtension {
+	function createBtwGuard(parentPrompt: string): InlineExtension {
 		return {
 			name: "btw-guard",
 			factory: (guardPi) => {
 				guardPi.on("before_agent_start", (event) => {
-					if (captured) {
-						// Replay the parent's exact request bytes: the captured system
-						// prompt overrides every other option for this run.
-						event.systemPromptOptions.forceSystemPrompt = captured.system;
-						return;
-					}
-					// No capture yet (fresh session, non-OpenAI payload shape):
-					// fall back to restoring a deep copy of the base-options
-					// snapshot. The runner keeps mutating this options object after
-					// the handlers return, the snapshot must stay pristine.
-					Object.assign(event.systemPromptOptions, structuredClone(snapshot));
+					// Replay the parent's request prompt verbatim: the probe read it
+					// inside a prepared request, so it carries the per-run injections
+					// that no idle render has, and the fork's prefix stays byte-identical.
+					event.systemPromptOptions.forceSystemPrompt = parentPrompt;
 				});
 				// Tools stay declared in the request (byte-identity with the parent);
 				// every execution is denied and the turn terminated, the pi-native
@@ -1034,18 +1018,18 @@ export default function (pi: ExtensionAPI) {
 
 	/**
 	 * Wire-faithful declarations for EVERY active tool of the parent, in
- * captured-payload order with a deny-only execute. Preferred source: the
- * parent's last request payload (exact order and content). Fallback when no
- * capture exists: pi.getAllTools() definitions in getActiveTools order — still
- * the parent's actual definitions, including extension overrides of built-in
- * names (unified-edit's "edit"). _refreshToolRegistry lets customTools override
+ * getActiveTools order with a deny-only execute, from the parent's actual
+ * definitions: pi factory definitions for un-overridden built-ins (they carry
+ * constrainedSampling/TypeBox fields that ToolInfo strips and the serializer
+ * needs for strictness), getAllTools() replicas for extension overrides of
+ * built-in names (unified-edit's "edit") and custom tools. _refreshToolRegistry lets customTools override
  * same-named built-ins, and _applyToolLoadout preserves the current
  * state.tools order (the assignment below sets the baseline), so the side
  * request's tools param stays byte-identical without running any parent
  * extension factory. MCP and other runtime-registered tools are a known
  * limitation and are skipped.
 	 */
-	function buildSideToolDefinitions(ctx: ExtensionCommandContext, captured: CapturedParentRequest | null): ToolDefinition[] {
+	function buildSideToolDefinitions(ctx: ExtensionCommandContext): ToolDefinition[] {
 		const cwd = ctx.sessionManager.getCwd();
 		// Full built-in definitions: they carry constrainedSampling/TypeBox schema
 		// fields that ToolInfo strips and the serializer needs to classify
@@ -1064,43 +1048,13 @@ export default function (pi: ExtensionAPI) {
 		};
 		const allTools = pi.getAllTools();
 		const liveByname = new Map(allTools.map((tool) => [tool.name, tool]));
-		if (captured && captured.tools.length > 0) {
-			// Captured order, live content: the payload gives the exact declaration
-			// order the provider saw; content comes from the parent's live
-			// definitions, with the pi factory preferred for un-overridden
-			// built-ins so strictness classification matches byte-for-byte.
-			return captured.tools.flatMap((capturedTool) => {
-				const live = liveByname.get(capturedTool.name);
-				if (!live) {
-					return [];
-				}
-				const factoryTool = builtinFactories[capturedTool.name]?.();
-				if (
-					factoryTool &&
-					factoryTool.description === live.description &&
-					JSON.stringify(factoryTool.parameters) === JSON.stringify(live.parameters)
-				) {
-					return [factoryTool];
-				}
-				return [
-					{
-						name: live.name,
-						label: live.name,
-						description: live.description,
-						parameters: live.parameters,
-						annotations: live.annotations,
-						execute: denySideToolExecute,
-					},
-				];
-			});
-		}
 		const active = pi.getActiveTools();
 		if (active.length === 0) {
 			return [];
 		}
 		const definitions: ToolDefinition[] = [];
 		for (const name of active) {
-			const info = allTools.find((tool) => tool.name === name);
+			const info = liveByname.get(name);
 			if (!info) {
 				continue;
 			}
@@ -1117,7 +1071,7 @@ export default function (pi: ExtensionAPI) {
 				name: info.name,
 				label: info.name,
 				description: info.description,
-				parameters: info.parameters,
+				parameters: info.parameters as ToolDefinition["parameters"],
 				annotations: info.annotations,
 				execute: denySideToolExecute,
 			});
@@ -1125,26 +1079,378 @@ export default function (pi: ExtensionAPI) {
 		return definitions;
 	}
 
+	// ---------------------------------------------------------- request prompt
+	//
+	// The prompt the provider sees is not the idle render: per-run injections
+	// (memory sections, another extension's forced prompt) live only inside a
+	// run, because pi discards `_runSystemPromptOptions` in the run's finally.
+	// A real run is read for free inside `context_with_system` and kept as the
+	// replay bytes. Without one (fresh runtime, branch switch) a probe runs
+	// instead: it sends an empty user message and aborts it at turn_start, so
+	// request preparation still reports the complete prompt through
+	// `context_with_system` while no provider request is made. Probe messages
+	// are blanked at message_end and omitted from the projection at turn_end.
+
+	const PROBE_TIMEOUT_MS = 8_000;
+	/** Correlation token, visible only inside our own sendUserMessage() call. */
+	const probeToken = new AsyncLocalStorage<string>();
+
+	/** System prompt of this runtime's last real request: the bytes the provider
+	 * just cached, so the fork can replay them without a probe. Cleared whenever
+	 * the session or branch changes, since those bytes belong to another branch. */
+	let lastRequestPrompt: string | null = null;
+	/** Compaction in force when `lastRequestPrompt` was read: a compaction rewrites
+	 * the projection, so bytes captured before it no longer describe this branch. */
+	let lastRequestCompactionId: string | null = null;
+
+	/** Probe messages a previous runtime persisted without their context_edit
+	 * tombstones (it died between message_end and turn_end). Identities filter the
+	 * next request; entry ids earn the tombstones at the next settle boundary. */
+	let orphanProbeIdentities = new Set<string>();
+	let orphanProbeEntries: string[] = [];
+
+	/** Id of the compaction entry the branch currently ends under, if any. */
+	function currentCompactionId(entries: readonly SessionEntry[]): string | null {
+		for (let index = entries.length - 1; index >= 0; index -= 1) {
+			const entry = entries[index];
+			if (entry?.type === "compaction") {
+				return entry.id;
+			}
+		}
+		return null;
+	}
+
+	/** The captured request prompt, unless a compaction or another model retired it. */
+	function capturedRequestPrompt(ctx: ExtensionCommandContext): string | null {
+		if (lastRequestPrompt === null) {
+			return null;
+		}
+		return lastRequestCompactionId === currentCompactionId(ctx.sessionManager.getEntries())
+			? lastRequestPrompt
+			: null;
+	}
+
+	function messageKey(role: string, timestamp: number): string {
+		return `${role}:${timestamp}`;
+	}
+
+	function isBlankUserContent(content: string | readonly { type: string; text?: string }[]): boolean {
+		if (typeof content === "string") {
+			return content === "";
+		}
+		return content.every((part) => part.type === "text" && (part.text ?? "") === "");
+	}
+
+	/** Find probe artifacts that were persisted without their omission records. */
+	function findProbeOrphans(entries: readonly SessionEntry[]): {
+		identities: Set<string>;
+		entryIds: string[];
+	} {
+		const omitted = new Set<string>();
+		for (const entry of entries) {
+			if (entry.type === "context_edit") {
+				omitted.add(entry.targetId);
+			}
+		}
+		const identities = new Set<string>();
+		const entryIds: string[] = [];
+		for (const entry of entries) {
+			if (entry.type !== "message" || omitted.has(entry.id)) {
+				continue;
+			}
+			const message = entry.message;
+			const isProbe =
+				message.role === "user"
+					? isBlankUserContent(message.content)
+					: message.role === "assistant" &&
+						message.content.length === 0 &&
+						message.stopReason === "stop" &&
+						message.usage.totalTokens === 0;
+			if (isProbe) {
+				identities.add(messageKey(message.role, message.timestamp));
+				entryIds.push(entry.id);
+			}
+		}
+		return { identities, entryIds };
+	}
+
+	/** Consume the pending orphan tombstones; empty when nothing is left. */
+	function takeOrphanTombstones(): ContextEditEntryDraft[] {
+		if (orphanProbeEntries.length === 0) {
+			return [];
+		}
+		const tombstones: ContextEditEntryDraft[] = orphanProbeEntries.map((targetId) => ({
+			type: "context_edit",
+			targetId,
+			replacement: null,
+		}));
+		orphanProbeEntries = [];
+		orphanProbeIdentities = new Set<string>();
+		return tombstones;
+	}
+
+	type ProbeIdentity = { role: "user" | "assistant"; timestamp: number };
+	type ProbeAttempt = {
+		token: string;
+		phase: "waiting" | "running";
+		prompt: string | null;
+		identities: ProbeIdentity[];
+		promptSeen: boolean;
+		settled: boolean;
+		resolve: (prompt: string | null) => void;
+		timer: ReturnType<typeof setTimeout> | undefined;
+	};
+	let probeAttempt: ProbeAttempt | null = null;
+	/** Whether the probe hid the working row, so only it restores it. */
+	let probeWorkingHidden = false;
+
+	function hideWorkingRow(ctx: ExtensionContext): void {
+		if (probeWorkingHidden) {
+			return;
+		}
+		probeWorkingHidden = true;
+		ctx.ui.setWorkingVisible(false);
+	}
+
+	function restoreWorkingRow(ctx: ExtensionContext): void {
+		if (!probeWorkingHidden) {
+			return;
+		}
+		probeWorkingHidden = false;
+		ctx.ui.setWorkingVisible(true);
+	}
+
+	/** Whether the current handler runs inside the probe's own run. */
+	function isProbeRun(): boolean {
+		return probeAttempt !== null && probeToken.getStore() === probeAttempt.token;
+	}
+
+	function settleProbe(attempt: ProbeAttempt, prompt: string | null): void {
+		if (attempt.settled) {
+			return;
+		}
+		attempt.settled = true;
+		if (attempt.timer !== undefined) {
+			clearTimeout(attempt.timer);
+		}
+		attempt.timer = undefined;
+		attempt.resolve(prompt);
+	}
+
+	function startProbe(ctx: ExtensionCommandContext): Promise<string | null> {
+		return new Promise((resolve) => {
+			const attempt: ProbeAttempt = {
+				token: randomUUID(),
+				phase: "waiting",
+				prompt: null,
+				identities: [],
+				promptSeen: false,
+				settled: false,
+				resolve,
+				timer: undefined,
+			};
+			// Ownership outlives the timeout: a run that starts late must still be
+			// claimed, aborted, and cleaned, or an empty prompt would reach the
+			// provider and stay in the transcript. A send that never starts a run
+			// leaves the probe unavailable for this runtime; the capture tier re-arms
+			// on the next real request, so that cost is bounded.
+			attempt.timer = setTimeout(() => {
+				settleProbe(attempt, null);
+				// No run started, so nothing will restore the row at settle time.
+				if (attempt.phase === "waiting") {
+					restoreWorkingRow(ctx);
+				}
+			}, PROBE_TIMEOUT_MS);
+			probeAttempt = attempt;
+			// The probe is not the user's request; its run must not paint a working row.
+			hideWorkingRow(ctx);
+			// Fire and forget: pi reports a failed send through the extension error
+			// channel, never by throwing here.
+			probeToken.run(attempt.token, () => pi.sendUserMessage(""));
+		});
+	}
+
+	/** The complete prompt of a fresh request, or null when a probe is unsafe. */
+	async function captureForRequestPrompt(
+		ctx: ExtensionCommandContext,
+		settingsManager: SettingsManager,
+		model: NonNullable<ExtensionCommandContext["model"]>,
+	): Promise<string | null> {
+		if (probeAttempt !== null || !ctx.isIdle() || ctx.hasPendingMessages()) {
+			return null;
+		}
+		// The probe prepares a request: a session at the compaction threshold would
+		// compact during it, rewriting the very prefix the fork replays.
+		const usage = ctx.getContextUsage();
+		if (
+			usage?.tokens != null &&
+			shouldCompact(usage.tokens, usage.contextWindow, settingsManager.getCompactionSettings(model))
+		) {
+			return null;
+		}
+		return startProbe(ctx);
+	}
+
+	pi.on("input", (event): InputEventResult | undefined => {
+		// Another extension's input transform may have rewritten the empty prompt;
+		// it carries no instructions, so keep it empty.
+		if (!isProbeRun() || event.text === "") {
+			return undefined;
+		}
+		return { action: "transform", text: "" };
+	});
+
+	pi.on("before_agent_start", (event) => {
+		if (probeAttempt === null || probeAttempt.phase !== "waiting" || !isProbeRun()) {
+			return;
+		}
+		// A foreign run keeps running untouched; only our own user run is claimed.
+		if (event.messageType === "user") {
+			probeAttempt.phase = "running";
+		}
+	});
+
+	pi.on("turn_start", (_event, ctx) => {
+		if (probeAttempt === null || probeAttempt.phase !== "running" || !isProbeRun()) {
+			return;
+		}
+		// Abort here, not at before_provider_request: preparation continues past
+		// this point, and some transports never reach the payload hook.
+		ctx.abort();
+	});
+
+	pi.on("context_with_system", (event, ctx) => {
+		if (probeAttempt !== null && probeAttempt.phase === "running" && isProbeRun()) {
+			probeAttempt.prompt ??= ctx.getSystemPrompt();
+			return;
+		}
+		// A real request just read its prompt: those exact bytes are what the
+		// provider cached, so a fork replays them instead of probing again.
+		lastRequestPrompt = ctx.getSystemPrompt();
+		lastRequestCompactionId = currentCompactionId(ctx.sessionManager.getEntries());
+		if (orphanProbeIdentities.size === 0) {
+			return;
+		}
+		// Orphaned probe artifacts of a previous runtime never reach the provider.
+		// Dropping non-system messages keeps the system positions and the prefix.
+		const kept = event.messages.filter((message) => {
+			if (message.role !== "user" && message.role !== "assistant") {
+				return true;
+			}
+			return !orphanProbeIdentities.has(messageKey(message.role, message.timestamp));
+		});
+		return kept.length === event.messages.length ? undefined : { messages: kept };
+	});
+
+	pi.on("message_start", (event) => {
+		if (probeAttempt === null || probeAttempt.phase !== "running" || !isProbeRun()) {
+			return;
+		}
+		if (event.message.role === "user") {
+			// Only the run's first user message is the probe prompt: a message
+			// delivered while the run starts (a loop job, a queued send) is not ours.
+			if (probeAttempt.promptSeen) {
+				return;
+			}
+			probeAttempt.promptSeen = true;
+		} else if (event.message.role !== "assistant") {
+			return;
+		}
+		probeAttempt.identities.push({ role: event.message.role, timestamp: event.message.timestamp });
+	});
+
+	pi.on("message_end", (event) => {
+		if (probeAttempt === null || probeAttempt.phase !== "running" || !isProbeRun()) {
+			return;
+		}
+		const message = event.message;
+		if (message.role === "user") {
+			// Blank only the prompt this probe created; anything else stays intact.
+			const mine = probeAttempt.identities.some(
+				(identity) => identity.role === "user" && identity.timestamp === message.timestamp,
+			);
+			return mine ? { message: { ...message, content: [] } } : undefined;
+		}
+		// The abort surfaces as an empty error message. Its wording differs per
+		// runtime and API, so key on the shape and never hide a real answer.
+		if (
+			message.role === "assistant" &&
+			message.content.length === 0 &&
+			(message.stopReason === "error" || message.stopReason === "aborted")
+		) {
+			return { message: { ...message, content: [], stopReason: "stop", errorMessage: undefined } };
+		}
+		return undefined;
+	});
+
+	pi.on("turn_end", (event) => {
+		// Omit the probe's own entries from every later projection, so neither the
+		// parent's next request nor the fork's replayed prefix sees them.
+		const edits: ContextEditEntryDraft[] = [];
+		if (probeAttempt !== null && probeAttempt.phase === "running" && isProbeRun()) {
+			for (const { sourceEntry, messages } of event.context.contextEntries) {
+				if (sourceEntry.type !== "message" || messages.length === 0) {
+					continue;
+				}
+				const message = sourceEntry.message;
+				const mine = probeAttempt.identities.some(
+					(identity) => identity.role === message.role && identity.timestamp === message.timestamp,
+				);
+				if (mine) {
+					edits.push({ type: "context_edit", targetId: sourceEntry.id, replacement: null });
+				}
+			}
+		}
+		// Aborted runs skip the before-settle boundary, so this turn is where a
+		// resumed session's orphaned probe entries earn their tombstones.
+		edits.push(...takeOrphanTombstones());
+		if (edits.length === 0) {
+			return undefined;
+		}
+		return { entries: [...event.entries, ...edits] };
+	});
+
+	pi.on("agent_settled", (_event, ctx) => {
+		if (!isProbeRun()) {
+			return;
+		}
+		restoreWorkingRow(ctx);
+		const attempt = probeAttempt;
+		if (attempt === null || attempt.phase !== "running") {
+			return;
+		}
+		probeAttempt = null;
+		settleProbe(attempt, attempt.prompt);
+	});
+
 	async function createSideSession(ctx: ExtensionCommandContext, contentLeafId: string | null): Promise<SideSessionRuntime | null> {
 		const model = ctx.model;
 		if (!model) {
 			return null;
 		}
 
-		// Snapshot before any await: the fork must freeze the prompt state as of
-		// this question, not as of whenever discovery finishes.
-		const snapshot: PromptOptionsSnapshot = structuredClone(ctx.getSystemPromptOptions());
 		// In-memory settings copy, warming off: the idle warmer must never spend
 		// on a session that only exists to answer side questions.
 		const settingsManager = SettingsManager.inMemory(
 			{ ...pi.getSettings(), cacheWarming: "off" },
 			{ projectTrusted: ctx.isProjectTrusted() },
 		);
+		// The prompt the provider sees, not the idle render: per-run injections
+		// (memory sections, another extension's forced prompt) exist only inside a
+		// run, so read them from the probe run when one is safe to start, and
+		// accept the idle render otherwise.
+		// The prompt the provider sees, not the idle render: per-run injections
+		// (memory sections, another extension's forced prompt) exist only inside a
+		// run, so read the captured request bytes first, probe when none describe
+		// this branch, and accept the live render as the last resort.
+		const parentPrompt =
+			capturedRequestPrompt(ctx) ??
+			(await captureForRequestPrompt(ctx, settingsManager, model)) ??
+			ctx.getSystemPrompt();
 		// Byte-identity comes from data, not runtime parity: the prompt via the
-		// guard's capture replay (fallback: snapshot restore), tool declarations
-		// via buildSideToolDefinitions(). No parent extension runs here — their
-		// factories would re-write shared module state (loop's captured `api`,
-		// for example) and hijack the parent's live handlers.
+		// guard replay, tool declarations via buildSideToolDefinitions(). No parent
+		// extension runs here — their factories would re-write shared module state
+		// (loop's captured `api`, for example) and hijack the parent's handlers.
 		const loader = new DefaultResourceLoader({
 			cwd: ctx.sessionManager.getCwd(),
 			agentDir: getAgentDir(),
@@ -1154,7 +1460,7 @@ export default function (pi: ExtensionAPI) {
 			noContextFiles: true,
 			noPromptTemplates: true,
 			noThemes: true,
-			extensionFactories: [createBtwGuard(snapshot, lastParentRequest)],
+			extensionFactories: [createBtwGuard(parentPrompt)],
 		});
 		await loader.reload();
 		// The guard is the only thing standing between the side question and the
@@ -1177,15 +1483,15 @@ export default function (pi: ExtensionAPI) {
 			// byte-for-byte (built-ins from the shared registry, customs from the
 			// replicated definitions), and the guard denies every execution.
 			tools: pi.getActiveTools(),
-			customTools: buildSideToolDefinitions(ctx, lastParentRequest),
+			customTools: buildSideToolDefinitions(ctx),
 		});
 
 		// Order baseline: _applyToolLoadout rebuilds state.tools from the registry
 		// on every request, but it preserves the current order ("kept" first), so
-		// one assignment in captured-payload order holds for the session's life.
+		// one assignment in getActiveTools order holds for the session's life.
 		// The cast is shape-only: ToolDefinition and AgentTool agree on every
 		// request-facing field, and execute never runs under the guard.
-		session.state.tools = buildSideToolDefinitions(ctx, lastParentRequest) as unknown as AgentSession["state"]["tools"];
+		session.state.tools = buildSideToolDefinitions(ctx) as unknown as AgentSession["state"]["tools"];
 
 		// Seed via the session manager: AgentSession's prepareRequest hook rebuilds
 		// context from the session manager's projection, so plain
@@ -1739,39 +2045,31 @@ export default function (pi: ExtensionAPI) {
 	});
 
 	pi.on("session_start", async (_event, ctx) => {
-		// A capture from a previous parent session would replay the wrong bytes.
-		lastParentRequest = null;
+		lastRequestPrompt = null;
+		const orphans = findProbeOrphans(ctx.sessionManager.getEntries());
+		orphanProbeIdentities = orphans.identities;
+		orphanProbeEntries = orphans.entryIds;
 		await restoreThread(ctx);
 	});
 
-	// Cache-safe params, pi edition: keep the last request bytes the provider
- // actually saw, so a side fork can replay them for a prefix-cache hit.
-	pi.on("before_provider_request", (event) => {
-		const payload = event.payload as
-			| { messages?: Array<{ role?: unknown; content?: unknown }>; tools?: Array<{ function?: unknown }> }
-			| null
-			| undefined;
-		const first = payload?.messages?.[0];
-		const tools = payload?.tools;
-		if (!first || first.role !== "system" || typeof first.content !== "string" || !Array.isArray(tools)) {
-			return;
-		}
-		const declarations = tools
-			.map((tool) => tool.function as { name?: unknown; description?: unknown; parameters?: unknown } | undefined)
-			.filter((fn): fn is { name: string; description: string; parameters: unknown } => {
-				return typeof fn?.name === "string" && typeof fn?.description === "string" && typeof fn?.parameters === "object" && fn.parameters !== null;
-			});
-		if (declarations.length === 0) {
-			return;
-		}
-		lastParentRequest = { system: first.content, tools: declarations };
+	pi.on("model_select", () => {
+		// The captured bytes belong to the previous model's request.
+		lastRequestPrompt = null;
 	});
 
 	pi.on("session_tree", async (_event, ctx) => {
+		// Another branch's request prompt is not this branch's cached prefix.
+		lastRequestPrompt = null;
 		await restoreThread(ctx);
 	});
 
-	pi.on("session_shutdown", async () => {
+	pi.on("session_shutdown", async (_event, ctx) => {
+		lastRequestPrompt = null;
+		restoreWorkingRow(ctx);
+		if (probeAttempt !== null) {
+			settleProbe(probeAttempt, null);
+			probeAttempt = null;
+		}
 		const dying = cancelActiveRun();
 		await disposeSideSession();
 		await settleRun(dying);
