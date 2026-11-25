@@ -967,19 +967,34 @@ export default function (pi: ExtensionAPI) {
 	 */
 	function buildSideSessionManager(ctx: ExtensionCommandContext, model: NonNullable<ExtensionCommandContext["model"]>): SessionManager {
 		const shareSessionId = model.api === "openai-completions" || model.api === "openai-responses";
-		// Orphaned probe entries are dropped from the fork's own seed too: they are
-		// not messages the parent's request ever contained.
-		const entries = ctx.sessionManager
-			.getEntries()
-			.filter((entry) => !orphanProbeEntries.includes(entry.id));
+		// Every entry is copied, orphaned probe entries included. Dropping them
+		// would leave their children pointing at a missing parent, and the path
+		// walk stops at a dangling parentId, silently truncating the very prefix
+		// this fork exists to replay. (The orphan can also *be* the parent's leaf
+		// right after a resumed runtime, which would make branch() throw.)
 		const manager = SessionManager.inMemory(
 			ctx.sessionManager.getCwd(),
 			shareSessionId ? { id: ctx.sessionManager.getSessionId() } : {},
-			entries,
+			ctx.sessionManager.getEntries(),
 		);
 		const mainLeafId = ctx.sessionManager.getLeafId();
 		if (mainLeafId) {
 			manager.branch(mainLeafId);
+		}
+		// Hide them the way the main session will at its next turn_end: branch-local
+		// context_edit tombstones, which the projection applies. On the fork only —
+		// the parent's manager is write-through appendXXX verbs btw never owns.
+		// appendContextEdit refuses a target off the active branch, which an orphan
+		// on an abandoned path (after session_tree) would be, so match the fork's
+		// own path. These land before the thread messages are seeded, so the fork's
+		// leaf chain stays "parent prefix, then tombstones, then seed".
+		if (orphanProbeEntries.length > 0) {
+			const onPath = new Set(manager.getBranch().map((entry) => entry.id));
+			for (const targetId of orphanProbeEntries) {
+				if (onPath.has(targetId)) {
+					manager.appendContextEdit(targetId, null);
+				}
+			}
 		}
 		return manager;
 	}
