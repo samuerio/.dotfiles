@@ -96,16 +96,16 @@
     "prettier.tabWidth": 4,
     "prettier.useTabs": false,
     "coc.preferences.extensionUpdateCheck": "never",
-    "coc.preferences.formatOnSaveFiletypes": [
-        "rust",
-        "go",
-        "json",
-        "python",
-        "javascript",
-        "typescript",
-        "lua",
-        "java"
-    ],
+    //"coc.preferences.formatOnSaveFiletypes": [
+    //"rust",
+    //"go",
+    //"json",
+    //"python",
+    //"javascript",
+    //"typescript",
+    //"lua",
+    //"java"
+    //],
     "rust-analyzer.updates.checkOnStartup": false,
     "python.pythonPath": "/usr/bin/python3",
     "python.linting.enabled": false,
