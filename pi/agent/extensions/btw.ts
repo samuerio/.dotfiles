@@ -201,11 +201,14 @@ function joinTextParts(parts: unknown): string {
 		.trim();
 }
 
-function extractEventAssistantText(message: unknown): string {
-	if (!message || typeof message !== "object") return "";
-	const maybeMessage = message as { role?: unknown; content?: unknown };
-	if (maybeMessage.role !== "assistant") return "";
-	return joinTextParts(maybeMessage.content);
+/**
+ * Side-session message events carry an AgentMessage union: the agent loop emits
+ * message_start/message_end for user messages and tool results too, so nothing
+ * downstream may assume an assistant frame. Narrow once, here.
+ */
+function asAssistantMessage(message: unknown): AssistantMessage | null {
+	if (!message || typeof message !== "object") return null;
+	return (message as { role?: unknown }).role === "assistant" ? (message as AssistantMessage) : null;
 }
 
 function getLastAssistantMessage(session: AgentSession): AssistantMessage | null {
@@ -1524,14 +1527,15 @@ export default function (pi: ExtensionAPI) {
 				case "message_update":
 				case "message_end": {
 					// message_update carries the cumulative message — no delta work.
-					const assistantMessage = event.message;
-					if (assistantMessage?.role === "assistant") {
-						pendingAssistant = assistantMessage;
-					}
-					const streamed = extractEventAssistantText(assistantMessage);
-					if (streamed) {
-						pendingAnswer = streamed;
-						pendingError = null;
+					// event.message is an AgentMessage, not necessarily assistant.
+					const assistant = asAssistantMessage(event.message);
+					if (assistant) {
+						pendingAssistant = assistant;
+						const streamed = joinTextParts(assistant.content);
+						if (streamed) {
+							pendingAnswer = streamed;
+							pendingError = null;
+						}
 					}
 					setOverlayStatus(event.type === "message_end" ? "Finalizing side response..." : "Streaming side response...", true);
 					return;
