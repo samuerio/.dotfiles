@@ -5,7 +5,7 @@
  * (project `.pi/modes.json` first, then global agent `modes.json`):
  * `modes[currentMode].roles.subagents` — a one-shot worker call is
  * semantically a subagent. Consumed by extensions that run one-shot LLM
- * requests (answer.ts, handoff.ts, inline.ts, goal.ts, compact-worker.ts).
+ * requests (answer.ts, handoff.ts, inline.ts, compact-worker.ts).
  *
  * This directory intentionally has no index.ts: pi only auto-loads
  * `extensions/*.ts` files and subdirectories with index.ts/package.json.
