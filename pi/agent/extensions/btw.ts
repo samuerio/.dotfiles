@@ -958,18 +958,17 @@ export default function (pi: ExtensionAPI) {
 	 * current one (inMemory's default leaf is the copied tail, which is wrong
 	 * for navigated parents).
 	 *
-	 * Session id is provider-aware, decided by measurement: the opencode-go
-	 * gateway keys prefix-cache affinity on the per-conversation header
-	 * (x-opencode-session, from Agent.sessionId), so a fresh id misses the
-	 * parent's cache entirely (cacheRead 0 vs full-prefix hit with the shared
-	 * id). OpenAI-style APIs share the parent's id — their dispose-time
-	 * cleanupSessionResources is a no-op for these APIs, so the side session
-	 * cannot poison parent state. Anthropic-style APIs keep per-session provider
-	 * state (thread continuation, strict-tool tracking) that a shared id would
-	 * let the side session dispose; those take a fresh id and eat the miss.
+	 * Session id is always the parent's, decided by measurement on both routes:
+	 * OpenAI-style relays key prefix-cache affinity on the per-conversation
+	 * header (x-opencode-session, from Agent.sessionId), so a fresh id misses
+	 * the parent's cache entirely, while anthropic-format relays turned out to
+	 * be content-addressed — a shared id and a fresh one hit the parent prefix
+	 * identically, and the side session's dispose left the parent's next
+	 * request untouched. Matches the subagent-manager fork, which also always
+	 * keeps the parent id. (Native api.anthropic.com threads are the one
+	 * per-session state a shared id could disturb; that endpoint is unused.)
 	 */
 	function buildSideSessionManager(ctx: ExtensionCommandContext, model: NonNullable<ExtensionCommandContext["model"]>): SessionManager {
-		const shareSessionId = model.api === "openai-completions" || model.api === "openai-responses";
 		// Every entry is copied, orphaned probe entries included. Dropping them
 		// would leave their children pointing at a missing parent, and the path
 		// walk stops at a dangling parentId, silently truncating the very prefix
@@ -977,7 +976,7 @@ export default function (pi: ExtensionAPI) {
 		// right after a resumed runtime, which would make branch() throw.)
 		const manager = SessionManager.inMemory(
 			ctx.sessionManager.getCwd(),
-			shareSessionId ? { id: ctx.sessionManager.getSessionId() } : {},
+			{ id: ctx.sessionManager.getSessionId() },
 			ctx.sessionManager.getEntries(),
 		);
 		const mainLeafId = ctx.sessionManager.getLeafId();

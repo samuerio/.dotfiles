@@ -647,16 +647,13 @@ async function runVerifier(
 	if (!entries.some((entry) => entry.type === "message")) {
 		return { kind: "failed", error: "no conversation to verify" };
 	}
-	// Session id is provider-aware (measured, see btw.ts): OpenAI-style APIs
-	// share the parent's id so the gateway routes the fork to the parent's
-	// cache; Anthropic-style APIs keep per-session provider state that a
-	// shared id would let the fork's dispose tear down, so those take a fresh
-	// id and eat the miss.
-	const shareSessionId =
-		model.api === "openai-completions" || model.api === "openai-responses";
+	// Session id is always the parent's (measured, see btw.ts): OpenAI-style
+	// relays need the shared id for gateway cache affinity, and anthropic-format
+	// relays are content-addressed, so sharing hit identically to a fresh id
+	// with no parent-state disturbance. Matches the subagent-manager fork.
 	const sessionManager = SessionManager.inMemory(
 		ctx.sessionManager.getCwd(),
-		shareSessionId ? { id: ctx.sessionManager.getSessionId() } : {},
+		{ id: ctx.sessionManager.getSessionId() },
 		entries,
 	);
 	const mainLeafId = ctx.sessionManager.getLeafId();
