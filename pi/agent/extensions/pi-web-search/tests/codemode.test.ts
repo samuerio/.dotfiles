@@ -34,11 +34,17 @@ vi.mock("../src/providers/index.js", () => ({
 import webSearchExtension from "../extensions/web-search.js";
 
 const originalAgentDir = process.env.PI_CODING_AGENT_DIR;
+const originalParallelKey = process.env.PARALLEL_API_KEY;
 let agentDir: string;
 
 beforeEach(async () => {
   agentDir = await mkdtemp(join(tmpdir(), "pi-web-search-codemode-"));
   process.env.PI_CODING_AGENT_DIR = agentDir;
+  // Parallel is a keyed-only provider; the mocked provider set below is only
+  // eligible when a key is present.
+  if (originalParallelKey === undefined) {
+    process.env.PARALLEL_API_KEY = "parallel-test";
+  }
   vi.stubGlobal("fetch", async () => {
     throw new Error("Tests must not touch the network.");
   });
@@ -50,6 +56,11 @@ afterEach(async () => {
     delete process.env.PI_CODING_AGENT_DIR;
   } else {
     process.env.PI_CODING_AGENT_DIR = originalAgentDir;
+  }
+  if (originalParallelKey === undefined) {
+    delete process.env.PARALLEL_API_KEY;
+  } else {
+    process.env.PARALLEL_API_KEY = originalParallelKey;
   }
   await rm(agentDir, { recursive: true, force: true });
 });

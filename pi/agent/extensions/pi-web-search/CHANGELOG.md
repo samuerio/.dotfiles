@@ -1,5 +1,14 @@
 # Changelog
 
+## Local fork changes
+
+### Changed
+
+- Remove the keyless Parallel free MCP search path. Search providers are eligible only with a
+  configured API key; `web_fetch` keeps its keyless Jina Reader backend. With no keyed
+  content-capable provider, a `thorough` search degrades to `basic` with an explanatory note
+  instead of funneling into the rate-limited free endpoint.
+
 ## 0.10.0
 
 ### Minor Changes

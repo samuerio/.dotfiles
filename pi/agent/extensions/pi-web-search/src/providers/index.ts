@@ -17,7 +17,9 @@ export function initProviders(config: LoadedConfig): InitializedProviders {
   if (config.apiKeys.EXA_API_KEY) {
     search.exa = createExaProvider(config.apiKeys.EXA_API_KEY);
   }
-  search.parallel = createParallelProvider(config.apiKeys.PARALLEL_API_KEY);
+  if (config.apiKeys.PARALLEL_API_KEY) {
+    search.parallel = createParallelProvider(config.apiKeys.PARALLEL_API_KEY);
+  }
 
   const fetch: InitializedProviders["fetch"] = {
     jina: createJinaProvider(config.apiKeys.JINA_API_KEY),

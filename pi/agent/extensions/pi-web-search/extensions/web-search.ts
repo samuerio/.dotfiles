@@ -266,26 +266,21 @@ export default function (pi: ExtensionAPI) {
           throw new Error("No fetch provider available.");
         }
 
-        try {
-          content = await provider.fetch(url, abortSignal);
-          providerName = provider.name;
-          pageCache.set(url, content, provider.name);
-        } catch (error) {
-          if (abortSignal.aborted) throw error;
-
-          const providerError = error instanceof Error ? error : new Error(String(error));
-          if (!isTransientProviderError(providerError)) {
-            throw providerError;
-          }
-
-          throw providerError;
-        }
+        content = await provider.fetch(url, abortSignal);
+        providerName = provider.name;
+        pageCache.set(url, content, provider.name);
+      }
+      // Both paths leave these set: cache entries carry a required provider
+      // field, and the fetch path assigns it explicitly. Narrow once here so
+      // no silent fallback can mask a miss if a second backend is ever added.
+      if (!content || !providerName) {
+        throw new Error("Web fetch produced no content.");
       }
 
       const chunk = paginateContent(content, offset, maxChars);
       const structuredContent: Static<typeof webFetchOutput> = {
         url,
-        provider: providerName ?? "jina",
+        provider: providerName,
         content: chunk.text,
         offset: chunk.offset,
         returnedChars: chunk.returnedChars,
@@ -298,11 +293,11 @@ export default function (pi: ExtensionAPI) {
         content: [
           {
             type: "text",
-            text: formatFetchContent(url, providerName ?? "jina", chunk),
+            text: formatFetchContent(url, providerName, chunk),
           },
         ],
         details: {
-          provider: providerName ?? "jina",
+          provider: providerName,
           url,
           totalChars: content.length,
           offset: chunk.offset,

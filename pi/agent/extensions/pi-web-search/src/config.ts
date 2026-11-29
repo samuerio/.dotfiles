@@ -30,6 +30,9 @@ const API_KEY_NAMES = [
   "JINA_API_KEY",
 ] satisfies ApiKeyEnvName[];
 
+const BASIC_CAPABILITIES: ReadonlySet<SearchCapability> = new Set(["search"]);
+const THOROUGH_CAPABILITIES: ReadonlySet<SearchCapability> = new Set(["search", "content"]);
+
 export function loadConfig(): LoadedConfig {
   const globalSettings = readSettingsFile(getGlobalSettingsPath());
   const projectSettingsPath = getProjectSettingsPath();
@@ -91,19 +94,21 @@ export function rankingFor(
   depth: SearchDepth,
   args: { freshness?: SearchFreshness; domains?: string[] },
 ): SearchProviderName[] {
-  if (depth === "thorough") return ["tavily", "exa", "brave", "parallel"];
-  if (args.domains?.length) return ["tavily", "exa", "brave", "parallel"];
-  if (args.freshness) return ["brave", "tavily", "exa", "parallel"];
+  // Thorough and domain-scoped requests start with the providers that carry
+  // content or honor domain filters; everything else starts with Brave, which
+  // handles freshness natively.
+  if (depth === "thorough" || args.domains?.length) {
+    return ["tavily", "exa", "brave", "parallel"];
+  }
   return ["brave", "tavily", "exa", "parallel"];
 }
 
 export function requiredCapabilities(depth: SearchDepth): ReadonlySet<SearchCapability> {
-  return depth === "thorough" ? new Set(["search", "content"]) : new Set(["search"]);
+  return depth === "thorough" ? THOROUGH_CAPABILITIES : BASIC_CAPABILITIES;
 }
 
 export function canServe(provider: SearchProvider, depth: SearchDepth): boolean {
-  const required = requiredCapabilities(depth);
-  for (const capability of required) {
+  for (const capability of requiredCapabilities(depth)) {
     if (!provider.capabilities.has(capability)) return false;
   }
   return true;
@@ -113,9 +118,11 @@ export function hasKey(
   config: LoadedConfig,
   providerName: SearchProviderName | FetchProviderName,
 ): boolean {
-  if (providerName === "jina" || providerName === "parallel") return true;
+  // Jina Reader works without a key at its free-tier limits; search
+  // providers are eligible only with a configured key.
+  if (providerName === "jina") return true;
 
-  return Boolean(config.apiKeys[SEARCH_KEY_BY_PROVIDER[providerName as SearchProviderName]]);
+  return Boolean(config.apiKeys[SEARCH_KEY_BY_PROVIDER[providerName]]);
 }
 
 export function resolveSearchProviders(
@@ -132,65 +139,48 @@ export function resolveSearchProviders(
       ? config.settings.preferredBasicProvider
       : config.settings.preferredThoroughProvider;
 
-  const providersInOrder: SearchProvider[] = [];
-  const notes: string[] = [];
-  const ranking = rankingFor(args.depth, args);
+  const selectProviders = (
+    names: readonly SearchProviderName[],
+    depth: SearchDepth,
+  ): SearchProvider[] => {
+    const selected: SearchProvider[] = [];
 
-  if (preferred) {
-    const candidate = searchProviders[preferred];
-    if (candidate && hasKey(config, candidate.name) && canServe(candidate, args.depth)) {
-      providersInOrder.push(candidate);
-    }
-  }
-
-  for (const name of ranking) {
-    const candidate = searchProviders[name];
-    if (
-      candidate &&
-      hasKey(config, candidate.name) &&
-      canServe(candidate, args.depth) &&
-      !providersInOrder.includes(candidate)
-    ) {
-      providersInOrder.push(candidate);
-    }
-  }
-
-  if (providersInOrder.length > 0) {
-    return { providers: providersInOrder, servedDepth: args.depth, notes };
-  }
-
-  if (args.depth === "thorough") {
-    const degradedProviders: SearchProvider[] = [];
-    for (const name of rankingFor("basic", args)) {
+    for (const name of names) {
       const candidate = searchProviders[name];
       if (
         candidate &&
         hasKey(config, candidate.name) &&
-        canServe(candidate, "basic") &&
-        !degradedProviders.includes(candidate)
+        canServe(candidate, depth) &&
+        !selected.includes(candidate)
       ) {
-        degradedProviders.push(candidate);
+        selected.push(candidate);
       }
     }
 
-    if (degradedProviders.length > 0) {
-      notes.push(
-        "Requested thorough search degraded to basic because no content-capable search provider is configured.",
-      );
+    return selected;
+  };
 
+  const ranking = rankingFor(args.depth, args);
+  const providers = selectProviders(preferred ? [preferred, ...ranking] : ranking, args.depth);
+
+  if (providers.length > 0) {
+    return { providers, servedDepth: args.depth, notes: [] };
+  }
+
+  if (args.depth === "thorough") {
+    const degraded = selectProviders(rankingFor("basic", args), "basic");
+    if (degraded.length > 0) {
       return {
-        providers: degradedProviders,
+        providers: degraded,
         servedDepth: "basic",
-        notes,
+        notes: [
+          "Requested thorough search degraded to basic because no content-capable search provider is configured.",
+        ],
       };
     }
   }
 
-  return {
-    providers: [],
-    servedDepth: args.depth,
-    notes,
-  };
+  return { providers: [], servedDepth: args.depth, notes: [] };
 }
 
 function readSettingsFile(filePath: string): {

@@ -21,36 +21,26 @@ export function formatSearchResults(args: FormatSearchResultsArgs): string {
     .filter((entry): entry is { index: number; content: string } => Boolean(entry.content));
 
   const contentMap = new Map<number, string>();
-  let omittedCount = 0;
 
-  const renderResultBlocks = (includedContentMap: Map<number, string>): string[] =>
-    args.results.map((result, index) =>
-      renderBaseResultBlock(result, index + 1, { omitSnippet: includedContentMap.has(index) }),
-    );
+  const render = (includedContent: Map<number, string>, omissionNote?: string): string =>
+    renderSearchDocument({
+      provider: args.provider,
+      servedDepth: args.servedDepth,
+      notes,
+      resultBlocks: args.results.map((result, index) =>
+        renderBaseResultBlock(result, index + 1, includedContent.has(index)),
+      ),
+      contentMap: includedContent,
+      omissionNote,
+    });
 
-  let text = renderSearchDocument({
-    provider: args.provider,
-    servedDepth: args.servedDepth,
-    notes,
-    resultBlocks: renderResultBlocks(contentMap),
-    contentMap,
-    omissionNote: undefined,
-  });
+  let text = render(contentMap);
 
   for (const candidate of topContentCandidates) {
     const baseExcerpt = truncateSnippet(candidate.content, SEARCH_CONTENT_EXCERPT_LIMIT);
     const tentativeMap = new Map(contentMap);
     tentativeMap.set(candidate.index, baseExcerpt);
-    const tentativeBlocks = renderResultBlocks(tentativeMap);
-
-    const tentativeText = renderSearchDocument({
-      provider: args.provider,
-      servedDepth: args.servedDepth,
-      notes,
-      resultBlocks: tentativeBlocks,
-      contentMap: tentativeMap,
-      omissionNote: undefined,
-    });
+    const tentativeText = render(tentativeMap);
 
     if (tentativeText.length <= SEARCH_OUTPUT_BUDGET) {
       contentMap.set(candidate.index, baseExcerpt);
@@ -58,47 +48,27 @@ export function formatSearchResults(args: FormatSearchResultsArgs): string {
       continue;
     }
 
-    const blockOverhead = `\nContent:\n\n`.length;
+    const blockOverhead = "\nContent:\n\n".length;
     const remaining = SEARCH_OUTPUT_BUDGET - text.length - blockOverhead;
     if (remaining < MIN_CONTENT_BLOCK_CHARS) {
-      omittedCount += 1;
       continue;
     }
 
     const trimmedExcerpt = truncateSnippet(candidate.content, remaining);
     if (trimmedExcerpt.length < MIN_CONTENT_BLOCK_CHARS) {
-      omittedCount += 1;
       continue;
     }
 
     contentMap.set(candidate.index, trimmedExcerpt);
-    const updatedBlocks = renderResultBlocks(contentMap);
-    text = renderSearchDocument({
-      provider: args.provider,
-      servedDepth: args.servedDepth,
-      notes,
-      resultBlocks: updatedBlocks,
-      contentMap,
-      omissionNote: undefined,
-    });
+    text = render(contentMap);
 
     if (text.length > SEARCH_OUTPUT_BUDGET) {
       contentMap.delete(candidate.index);
-      omittedCount += 1;
-      const revertedBlocks = renderResultBlocks(contentMap);
-      text = renderSearchDocument({
-        provider: args.provider,
-        servedDepth: args.servedDepth,
-        notes,
-        resultBlocks: revertedBlocks,
-        contentMap,
-        omissionNote: undefined,
-      });
+      text = render(contentMap);
     }
   }
 
-  omittedCount += topContentCandidates.length - contentMap.size - omittedCount;
-
+  const omittedCount = topContentCandidates.length - contentMap.size;
   const omissionUrl = topContentCandidates
     .map((candidate) => args.results[candidate.index]?.url)
     .find((url) => Boolean(url));
@@ -107,25 +77,7 @@ export function formatSearchResults(args: FormatSearchResultsArgs): string {
       ? `[Full extracted content omitted for ${omittedCount} result${omittedCount === 1 ? "" : "s"} due to output budget. Use web_fetch on ${omissionUrl} to read more.]`
       : undefined;
 
-  text = renderSearchDocument({
-    provider: args.provider,
-    servedDepth: args.servedDepth,
-    notes,
-    resultBlocks: renderResultBlocks(contentMap),
-    contentMap,
-    omissionNote,
-  });
-
-  if (text.length > SEARCH_OUTPUT_BUDGET && omissionNote) {
-    text = renderSearchDocument({
-      provider: args.provider,
-      servedDepth: args.servedDepth,
-      notes,
-      resultBlocks: renderResultBlocks(contentMap),
-      contentMap,
-      omissionNote,
-    });
-  }
+  text = render(contentMap, omissionNote);
 
   if (text.length > SEARCH_OUTPUT_BUDGET) {
     return `${text.slice(0, SEARCH_OUTPUT_BUDGET - 3).trimEnd()}...`;
@@ -219,11 +171,7 @@ function collectSearchNotes(args: FormatSearchResultsArgs): string[] {
   return [...new Set(notes)];
 }
 
-function renderBaseResultBlock(
-  result: SearchResult,
-  rank: number,
-  options?: { omitSnippet?: boolean },
-): string {
+function renderBaseResultBlock(result: SearchResult, rank: number, omitSnippet: boolean): string {
   const lines = [`### ${rank}. ${result.title}`, `URL: ${result.url}`];
 
   const normalizedDate = normalizeIsoDate(result.publishedAt);
@@ -231,7 +179,7 @@ function renderBaseResultBlock(
     lines.push(`Published: ${normalizedDate.slice(0, 10)}`);
   }
 
-  if (options?.omitSnippet) {
+  if (omitSnippet) {
     return lines.join("\n");
   }
 

@@ -57,11 +57,26 @@ describe("resolveSearchProviders", () => {
     expect(resolution.notes.join(" ")).toMatch(/degraded to basic/i);
   });
 
-  it("serves thorough searches with keyless Parallel instead of degrading", () => {
+  it("degrades thorough searches when Parallel has no key", () => {
     const brave = makeProvider("brave", ["search"]);
     const parallel = makeProvider("parallel", ["search", "content"]);
     const config = makeConfig({
       BRAVE_API_KEY: "brave-test",
+    });
+
+    const resolution = resolveSearchProviders({ depth: "thorough" }, { brave, parallel }, config);
+
+    expect(resolution.servedDepth).toBe("basic");
+    expect(resolution.providers.map((provider) => provider.name)).toEqual(["brave"]);
+    expect(resolution.notes.join(" ")).toMatch(/degraded to basic/i);
+  });
+
+  it("serves thorough searches with a keyed Parallel provider", () => {
+    const brave = makeProvider("brave", ["search"]);
+    const parallel = makeProvider("parallel", ["search", "content"]);
+    const config = makeConfig({
+      BRAVE_API_KEY: "brave-test",
+      PARALLEL_API_KEY: "parallel-test",
     });
 
     const resolution = resolveSearchProviders({ depth: "thorough" }, { brave, parallel }, config);
