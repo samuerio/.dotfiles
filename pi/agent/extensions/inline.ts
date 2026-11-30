@@ -54,9 +54,17 @@ const FRAMING_HEADER = `The following PI!: and PI?: markers are tasks from one f
 For PI!: tasks, complete the work the marker requests; modify files as needed to do so.
 For PI?: tasks, do what the marker asks; do not modify the marker's own file except to remove that marker's entire comment block afterwards.
 
+A <pi-hint> inside a task is addressed to you; it is never file content.
+
 After completing each task, remove its entire marker comment block. For /* ... */ comments or consecutive // comment lines, remove the whole block rather than only the marker line.
 
 Only remove the markers listed below; leave markers from other files untouched.`;
+
+// Added to action tasks only, inside the <pi-task> so it sits next to the
+// request it qualifies. Measured: the same sentence in the framing header is
+// read as background, and the model guesses at vague markers instead.
+const PI_ACTION_HINT =
+    "<pi-hint>If this request is unclear, ask me instead of guessing.</pi-hint>";
 
 const NO_GENUINE_MARKERS = "NO_GENUINE_MARKERS";
 
@@ -66,6 +74,9 @@ interface InlineTask {
     line: number;
     content: string; // raw rg output block (with path:line: / path-line- prefixes) inside the <pi-task>
     file: string;
+    // "question" for PI?: markers, "action" for PI!. Detected from the matched
+    // line only: after-context may quote markers that are not this task's.
+    kind?: "action" | "question";
 }
 
 interface InlineGroup {
@@ -166,10 +177,27 @@ function parsePiTasks(text: string): InlineTask[] {
         const line = parseInt(match[2], 10);
         const rawContent = match[3].trim();
         if (file && !isNaN(line) && rawContent) {
-            tasks.push({ line, content: rawContent, file });
+            tasks.push({
+                line,
+                content: rawContent,
+                file,
+                kind: markerKind(rawContent),
+            });
         }
     }
     return tasks;
+}
+
+// The matched line is a block's first line, prefixed by rg as path:line:TEXT.
+function markerKind(rawContent: string): "action" | "question" {
+    const matched = (rawContent.split("\n")[0] ?? "").replace(/^.*?:\d+:/, "");
+    return matched.includes("PI?:") ? "question" : "action";
+}
+
+// Batches persisted before `kind` existed carry no field; treat those as action
+// tasks so the hint still reaches them.
+function isActionTask(task: InlineTask): boolean {
+    return task.kind !== "question";
 }
 
 function groupTasks(tasks: InlineTask[]): InlineGroup[] {
@@ -221,7 +249,9 @@ function formatGroupContent(group: InlineGroup): string {
     const tasksText = group.tasks
         .map(
             (t) =>
-                `<pi-task file="${group.file}" line="${t.line}">\n${t.content}\n</pi-task>`,
+                `<pi-task file="${group.file}" line="${t.line}">\n${t.content}\n${
+                    isActionTask(t) ? `${PI_ACTION_HINT}\n` : ""
+                }</pi-task>`,
         )
         .join("\n\n");
     return `${FRAMING_HEADER}\n\n${tasksText}`;
