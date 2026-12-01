@@ -15,7 +15,7 @@ import {
 // ─── Action definitions (prompts migrated verbatim from agents/skills/explain/SKILL.md) ───
 
 interface ExplainAction {
-	value: string; // command argument, e.g. "what"
+	value: string; // flag spelling, e.g. "--what"; parsed by exact match only
 	label: string; // list title, e.g. "What it is"
 	description: string; // one-line description
 	prompt: string; // full rule text
@@ -23,44 +23,44 @@ interface ExplainAction {
 
 const ACTIONS: ExplainAction[] = [
 	{
-		value: "what",
+		value: "--what",
 		label: "What it is",
 		description: "What it is and what problem it solves",
 		prompt: "Explain what it is and what problem it solves.",
 	},
 	{
-		value: "13y",
+		value: "--13y",
 		label: "For a 13-year-old",
 		description: "Explain so a 13-year-old can understand",
 		prompt: "Explain this in a way a 13-year-old can understand.",
 	},
 	{
-		value: "ascii",
+		value: "--ascii",
 		label: "ASCII art",
 		description: "Explain using ASCII art diagrams",
 		prompt: "Explain this using ASCII art diagrams.",
 	},
 	{
-		value: "hist",
+		value: "--hist",
 		label: "History",
 		description: "Development history as a motivation chain",
 		prompt:
 			"Explain the development history as a motivation chain — walk through each generation along its evolution path and describe what problem each step was created to solve.",
 	},
 	{
-		value: "impl",
+		value: "--impl",
 		label: "Implementation",
 		description: "How it is implemented",
 		prompt: "Explain how it is implemented.",
 	},
 	{
-		value: "shape",
+		value: "--shape",
 		label: "Input/output shape",
 		description: "The input/output shape",
 		prompt: "Explain the input/output shape.",
 	},
 	{
-		value: "learn",
+		value: "--learn",
 		label: "Learning path",
 		description: "Steps to learn it, principles up to abstraction",
 		prompt: `Explain the learning path — lay out the steps for learning this target from the underlying principles up to the high-level abstraction.
@@ -71,7 +71,7 @@ Git: hand-written commands -> object model (commit/tree/blob) -> branch mechanic
 Database: SQL -> indexes -> execution plans -> ORM.`,
 	},
 	{
-		value: "cmp",
+		value: "--cmp",
 		label: "Comparison",
 		description: "Horizontal comparison with 2-4 peers",
 		prompt: `Explain by horizontal comparison.
@@ -117,47 +117,22 @@ function buildPrompt(action: ExplainAction, targetArgs: string): string {
 // ─── Argument parsing ────────────────────────────────────────────
 
 /**
- * Grammar: /explain [action] [-t <target>...]. -t/--target is greedy: it
- * consumes the rest of the line as the target, so multi-word targets need no
- * quoting and targets conflicting with action values stay expressible.
+ * Grammar: /explain [--what|--13y|--ascii|--hist|--impl|--shape|--learn|--cmp] [target text].
+ * Strict: the FIRST token must equal a flag string exactly (case-sensitive,
+ * no abbreviations; "what", "-what", "--What" are all target text). A flag in
+ * any other position stays target text, so the rest of the line is the target
+ * verbatim and a target word that happens to match an action value is
+ * unambiguous. Anything else falls back to the menu, keeping the whole
+ * argument text as the target.
  */
 export function parseExplainArgs(
 	args: string,
-): { actionValue: string; target: string; error: string | null } {
-	const tokens = args.trim().split(/\s+/);
-	let actionValue = "";
-	let inTarget = false;
-	const targetWords: string[] = [];
-	for (const token of tokens) {
-		const targetFlag = token === "-t" || token === "--target";
-		const eqForm = token.startsWith("--target=");
-		if (targetFlag || eqForm) {
-			inTarget = true;
-			if (eqForm && token.length > "--target=".length) {
-				targetWords.push(token.slice("--target=".length));
-			}
-		} else if (inTarget) {
-			targetWords.push(token);
-		} else if (token && !actionValue) {
-			actionValue = token;
-		} else if (token) {
-			return {
-				actionValue: "",
-				target: "",
-				error: `Missing -t/--target before "${token}". Usage: /explain [action] [-t <target>...]`,
-			};
-		}
-	}
-	const target = targetWords.join(" ");
-	if (inTarget && !target) {
-		return {
-			actionValue: "",
-			target: "",
-			error:
-				"Missing value after -t/--target. Usage: /explain [action] [-t <target>...]",
-		};
-	}
-	return { actionValue, target, error: null };
+): { action: ExplainAction | undefined; target: string } {
+	const trimmed = args.trim();
+	const first = trimmed.split(/\s+/)[0] ?? "";
+	const action = ACTIONS.find((a) => a.value === first);
+	if (!action) return { action: undefined, target: trimmed };
+	return { action, target: trimmed.slice(first.length).trim() };
 }
 
 // ─── Action selector (files.ts-style bordered SelectList) ────────
@@ -214,9 +189,7 @@ function showActionMenu<T extends SelectItem>(
 
 export default function (pi: ExtensionAPI) {
 	pi.registerCommand("explain", {
-		description: `Explain [action] [-t <target>...]: ${ACTIONS.map(
-			(a) => a.value,
-		).join("/")}`,
+		description: `Explain: [${ACTION_VALUES}] [target text]; menu when no action flag`,
 		getArgumentCompletions: (prefix: string): AutocompleteItem[] | null => {
 			const toCompletion = (a: ExplainAction) => ({
 				value: a.value,
@@ -230,48 +203,33 @@ export default function (pi: ExtensionAPI) {
 			return matches.length ? matches.map(toCompletion) : null;
 		},
 		handler: async (args: string, ctx: ExtensionCommandContext) => {
-			// Parse and validate first so invalid input fails fast instead of
-			// waiting for an in-flight turn. Deliver last: pi executes extension
-			// commands immediately even while streaming, but sendUserMessage
-			// without deliverAs throws then (prompt silently dropped); compaction
-			// throws even earlier. waitForIdle covers both.
-			const parsed = parseExplainArgs(args);
-			if (parsed.error) {
-				ctx.ui.notify(parsed.error, "error");
-				return;
-			}
-			const target = parsed.target;
+			const { action, target } = parseExplainArgs(args);
 			const deliver = async (prompt: string) => {
+				// pi executes extension commands immediately even while streaming,
+				// but sendUserMessage without deliverAs throws then (prompt silently
+				// dropped); compaction throws even earlier. waitForIdle covers both.
 				await ctx.waitForIdle();
 				pi.sendUserMessage(prompt);
 			};
 
-			if (parsed.actionValue) {
-				const action = ACTIONS.find((a) => a.value === parsed.actionValue);
-				if (!action) {
-					ctx.ui.notify(
-						`Unknown action "${parsed.actionValue}". Available: ${ACTION_VALUES}`,
-						"error",
-					);
-					return;
-				}
+			if (action) {
 				await deliver(buildPrompt(action, target));
 				return;
 			}
 
 			if (!ctx.hasUI) {
 				ctx.ui.notify(
-					"Choose an action explicitly in print/JSON mode: /explain [action] [-t <target>...]",
+					`Choose an action explicitly in print/JSON mode: /explain [${ACTION_VALUES}] [target]`,
 					"error",
 				);
 				return;
 			}
-			const action = await showActionMenu(ctx, "Explain what?", ACTIONS);
-			if (!action) {
+			const picked = await showActionMenu(ctx, "Explain what?", ACTIONS);
+			if (!picked) {
 				ctx.ui.notify("Explain cancelled.", "info");
 				return;
 			}
-			await deliver(buildPrompt(action, target));
+			await deliver(buildPrompt(picked, target));
 		},
 	});
 }
