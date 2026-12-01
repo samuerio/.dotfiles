@@ -1,68 +1,60 @@
-import {
-	DynamicBorder,
-	type ExtensionAPI,
-	type ExtensionCommandContext,
+import type {
+	ExtensionAPI,
+	ExtensionCommandContext,
 } from "@earendil-works/pi-coding-agent";
-import {
-	Container,
-	fuzzyFilter,
-	SelectList,
-	Text,
-	type AutocompleteItem,
-	type SelectItem,
-} from "@earendil-works/pi-tui";
+import { fuzzyFilter, type AutocompleteItem } from "@earendil-works/pi-tui";
 
 // ─── Action definitions (prompts migrated verbatim from agents/skills/explain/SKILL.md) ───
 
 interface ExplainAction {
 	value: string; // flag spelling, e.g. "--what"; parsed by exact match only
-	label: string; // list title, e.g. "What it is"
-	description: string; // one-line description
+	label: string; // completion list title (the flag itself)
+	description: string; // one-line completion hint
 	prompt: string; // full rule text
 }
 
 const ACTIONS: ExplainAction[] = [
 	{
 		value: "--what",
-		label: "What it is",
+		label: "--what",
 		description: "What it is and what problem it solves",
 		prompt: "Explain what it is and what problem it solves.",
 	},
 	{
 		value: "--13y",
-		label: "For a 13-year-old",
-		description: "Explain so a 13-year-old can understand",
+		label: "--13y",
+		description: "For a 13-year-old, explain so they can understand",
 		prompt: "Explain this in a way a 13-year-old can understand.",
 	},
 	{
 		value: "--ascii",
-		label: "ASCII art",
+		label: "--ascii",
 		description: "Explain using ASCII art diagrams",
 		prompt: "Explain this using ASCII art diagrams.",
 	},
 	{
 		value: "--hist",
-		label: "History",
+		label: "--hist",
 		description: "Development history as a motivation chain",
 		prompt:
 			"Explain the development history as a motivation chain — walk through each generation along its evolution path and describe what problem each step was created to solve.",
 	},
 	{
 		value: "--impl",
-		label: "Implementation",
+		label: "--impl",
 		description: "How it is implemented",
 		prompt: "Explain how it is implemented.",
 	},
 	{
 		value: "--shape",
-		label: "Input/output shape",
+		label: "--shape",
 		description: "The input/output shape",
 		prompt: "Explain the input/output shape.",
 	},
 	{
 		value: "--learn",
-		label: "Learning path",
-		description: "Steps to learn it, principles up to abstraction",
+		label: "--learn",
+		description: "Learning path, principles up to abstraction",
 		prompt: `Explain the learning path — lay out the steps for learning this target from the underlying principles up to the high-level abstraction.
 
 Examples:
@@ -72,7 +64,7 @@ Database: SQL -> indexes -> execution plans -> ORM.`,
 	},
 	{
 		value: "--cmp",
-		label: "Comparison",
+		label: "--cmp",
 		description: "Horizontal comparison with 2-4 peers",
 		prompt: `Explain by horizontal comparison.
 
@@ -106,6 +98,7 @@ Redis: Redis vs MySQL vs Memcached vs etcd
 	},
 ];
 
+const DEFAULT_ACTION = ACTIONS.find((a) => a.value === "--what")!;
 const ACTION_VALUES = ACTIONS.map((a) => a.value).join(", ");
 
 // ─── Prompt construction ─────────────────────────────────────────
@@ -121,115 +114,41 @@ function buildPrompt(action: ExplainAction, targetArgs: string): string {
  * Strict: the FIRST token must equal a flag string exactly (case-sensitive,
  * no abbreviations; "what", "-what", "--What" are all target text). A flag in
  * any other position stays target text, so the rest of the line is the target
- * verbatim and a target word that happens to match an action value is
- * unambiguous. Anything else falls back to the menu, keeping the whole
- * argument text as the target.
+ * verbatim. No flag defaults to --what with the whole argument text as the
+ * target, so print/JSON mode needs no special case and no menu exists.
  */
 export function parseExplainArgs(
 	args: string,
-): { action: ExplainAction | undefined; target: string } {
+): { action: ExplainAction; target: string } {
 	const trimmed = args.trim();
 	const first = trimmed.split(/\s+/)[0] ?? "";
 	const action = ACTIONS.find((a) => a.value === first);
-	if (!action) return { action: undefined, target: trimmed };
+	if (!action) return { action: DEFAULT_ACTION, target: trimmed };
 	return { action, target: trimmed.slice(first.length).trim() };
-}
-
-// ─── Action selector (files.ts-style bordered SelectList) ────────
-
-/**
- * Generic bordered SelectList. SelectList keeps the caller's item objects by
- * reference and hands the selected one back, so `done(item as T)` restores the
- * original typed item (same cast worktree-task.ts does with item.value).
- */
-function showActionMenu<T extends SelectItem>(
-	ctx: ExtensionCommandContext,
-	title: string,
-	items: T[],
-): Promise<T | null> {
-	return ctx.ui.custom<T | null>((tui, theme, _kb, done) => {
-		const container = new Container();
-		container.addChild(new DynamicBorder((str) => theme.fg("accent", str)));
-		container.addChild(new Text(theme.fg("accent", theme.bold(title))));
-
-		const selectList = new SelectList(items, items.length, {
-			selectedPrefix: (text) => theme.fg("accent", text),
-			selectedText: (text) => theme.fg("accent", text),
-			description: (text) => theme.fg("muted", text),
-			scrollInfo: (text) => theme.fg("dim", text),
-			noMatch: (text) => theme.fg("warning", text),
-		});
-		selectList.onSelect = (item) => done(item as T);
-		selectList.onCancel = () => done(null);
-
-		container.addChild(selectList);
-		container.addChild(
-			new Text(
-				theme.fg("dim", "Press enter to confirm or esc to cancel"),
-			),
-		);
-		container.addChild(new DynamicBorder((str) => theme.fg("accent", str)));
-
-		return {
-			render(width: number) {
-				return container.render(width);
-			},
-			invalidate() {
-				container.invalidate();
-			},
-			handleInput(data: string) {
-				selectList.handleInput(data);
-				tui.requestRender();
-			},
-		};
-	});
 }
 
 // ─── Extension registration ──────────────────────────────────────
 
 export default function (pi: ExtensionAPI) {
 	pi.registerCommand("explain", {
-		description: `Explain: [${ACTION_VALUES}] [target text]; menu when no action flag`,
+		description: `Explain: [${ACTION_VALUES}] [target text]; --what when no flag`,
 		getArgumentCompletions: (prefix: string): AutocompleteItem[] | null => {
 			const toCompletion = (a: ExplainAction) => ({
 				value: a.value,
 				label: a.label,
 				description: a.description,
 			});
-			if (!prefix) {
-				return ACTIONS.map(toCompletion);
-			}
-			const matches = fuzzyFilter(ACTIONS, prefix, (a) => `${a.value} ${a.label}`);
+			if (!prefix) return ACTIONS.map(toCompletion);
+			const matches = fuzzyFilter(ACTIONS, prefix, (a) => a.value);
 			return matches.length ? matches.map(toCompletion) : null;
 		},
 		handler: async (args: string, ctx: ExtensionCommandContext) => {
 			const { action, target } = parseExplainArgs(args);
-			const deliver = async (prompt: string) => {
-				// pi executes extension commands immediately even while streaming,
-				// but sendUserMessage without deliverAs throws then (prompt silently
-				// dropped); compaction throws even earlier. waitForIdle covers both.
-				await ctx.waitForIdle();
-				pi.sendUserMessage(prompt);
-			};
-
-			if (action) {
-				await deliver(buildPrompt(action, target));
-				return;
-			}
-
-			if (!ctx.hasUI) {
-				ctx.ui.notify(
-					`Choose an action explicitly in print/JSON mode: /explain [${ACTION_VALUES}] [target]`,
-					"error",
-				);
-				return;
-			}
-			const picked = await showActionMenu(ctx, "Explain what?", ACTIONS);
-			if (!picked) {
-				ctx.ui.notify("Explain cancelled.", "info");
-				return;
-			}
-			await deliver(buildPrompt(picked, target));
+			// pi executes extension commands immediately even while streaming,
+			// but sendUserMessage without deliverAs throws then (prompt silently
+			// dropped); compaction throws even earlier. waitForIdle covers both.
+			await ctx.waitForIdle();
+			pi.sendUserMessage(buildPrompt(action, target));
 		},
 	});
 }
