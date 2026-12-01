@@ -120,7 +120,7 @@ agent 全局设置（不再使用 `packages` 声明第三方扩展包，`package
 `extensions/subagent-manager/` submodule 提供（`task`/`finder`/`oracle`/`librarian` 四个工具）；
 `telegram.json` 配置 Telegram bot
 远程交互通道；`auth.json` 管理 API 密钥；`trust.json` 记录项目信任状态；`prompts/` 存放可复用
-提示词模板，现为子代理协作模板集（`ask-oracle`、`fanout`、`steer-subagent`、
+提示词模板，现为子代理协作模板集（`ask-oracle`、`steer-subagent`、
 `teach-me` 等）加 `clarify`/`summary` 等命令模板。
 `AGENTS.md` 定义 agent 行为规范；`models-store.json` 为模型清单的运行时存储（gitignore）。
 `sessions/`、`archive/`（session-search 归档落盘处）、`memory/`（pi-memory 数据根：global/ 与 projects/）、

@@ -5,7 +5,7 @@ import type {
 import { fuzzyFilter, type AutocompleteItem } from "@earendil-works/pi-tui";
 
 // ─── Mode definitions (directives migrated verbatim from
-// agents prompts/fork-subagent.md, prompts/use-subagent.md and the ad-hoc
+// prompts/fork-subagent.md, prompts/use-subagent.md, prompts/fanout.md and the ad-hoc
 // "use subagents as need, no wait" phrasing) ──────────────────────────
 
 interface DispatchMode {
@@ -34,6 +34,13 @@ const MODES: DispatchMode[] = [
 		description: "Subagents as needed, model decides count and type",
 		directive: "use subagents as need, no wait.",
 	},
+	{
+		value: "--max",
+		label: "--max",
+		description: "As many fresh subagents as you need, maximum parallelism",
+		directive:
+			"use as many fresh subagents (no wait) and tokens as you need.",
+	},
 ];
 
 const DEFAULT_MODE = MODES.find((m) => m.value === "--fresh")!;
@@ -51,7 +58,7 @@ function buildPrompt(mode: DispatchMode, task: string): string {
 // ─── Argument parsing ────────────────────────────────────────────
 
 /**
- * Grammar: /use-subagent [--fork|--fresh|--auto] [task text].
+ * Grammar: /use-subagent [--fork|--fresh|--auto|--max] [task text].
  * Strict: the FIRST token must equal a flag string exactly (case-sensitive,
  * no abbreviations). A flag in any other position stays task text, so the
  * rest of the line is the task verbatim. No flag defaults to --fresh with
