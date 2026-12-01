@@ -5,7 +5,7 @@ description: Show how you would implement or approach a task, using the show-me 
 
 # Show How Would Do
 
-how would you do it? show it with the show-me SKILL.
+Show how you would do it with the show-me SKILL.
 If anything needs clarification, just ask me directly.
 
 ## Output form
