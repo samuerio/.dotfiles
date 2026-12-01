@@ -17,7 +17,8 @@ IDE 级编辑能力，集成 `telescope`/`fzf` 搜索与 `opencode.nvim` AI 工�
 
 pi coding agent 的自定义 TypeScript 扩展集，仓库中除 `nvim/` 外最活跃的子系统。按职责分组：
 会话编排与交接（`continue`、`session-search`（search_sessions 工具 + /search-sessions 面板：browse 模式列出
-全部会话、Enter 注入代表命中、ctrl+e 追加会话引用、ctrl+o markdown 全文预览（n/N 匹配导航，不做内联高亮））、`handoff`、`session-breakdown`、`worktree-task`（worktree 隔离派发：
+全部会话、Enter 注入代表命中、ctrl+e 追加会话引用、ctrl+o markdown 全文预览（n/N 匹配导航，不做内联高亮））、`handoff`、`use-subagent`（/use-subagent
+[--fork|--fresh|--auto] [task]：委托分发命令，无 flag 默认 --fresh，吸收原 prompts 的 fork-subagent/use-subagent 模板）、`session-breakdown`、`worktree-task`（worktree 隔离派发：
 fresh git worktree（branch = alias）+ tmux 子会话 + `.pi/worktree-tasks/tasks/` 任务注册表 + 结果回报）、`tmux-split-fork`、
 `goal`（目标驱动自动迭代：`/goal` 命令族 + agent_settled 续跑循环 + worker 模型无工具 verifier 判定完成）、
 `loop`（定时任务：`/loop [interval] <prompt>` 命令 + loop_create/loop_list/loop_delete 模型工具，
@@ -119,8 +120,8 @@ agent 全局设置（不再使用 `packages` 声明第三方扩展包，`package
 `extensions/subagent-manager/` submodule 提供（`task`/`finder`/`oracle`/`librarian` 四个工具）；
 `telegram.json` 配置 Telegram bot
 远程交互通道；`auth.json` 管理 API 密钥；`trust.json` 记录项目信任状态；`prompts/` 存放可复用
-提示词模板，现为子代理协作模板集（`ask-oracle`、`fanout`、`fork-subagent`、`steer-subagent`、
-`use-subagent`、`teach-me` 等）加 `clarify`/`summary` 等命令模板。
+提示词模板，现为子代理协作模板集（`ask-oracle`、`fanout`、`steer-subagent`、
+`teach-me` 等）加 `clarify`/`summary` 等命令模板。
 `AGENTS.md` 定义 agent 行为规范；`models-store.json` 为模型清单的运行时存储（gitignore）。
 `sessions/`、`archive/`（session-search 归档落盘处）、`memory/`（pi-memory 数据根：global/ 与 projects/）、
 `git/`、`npm/node_modules/` 与 `bin/`（pi 自己下载的 `fd` 等工具二进制）为运行时与工具产物，随使用生成
