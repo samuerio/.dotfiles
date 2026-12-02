@@ -609,8 +609,14 @@ async function buildFullReviewPrompt(
         loadProjectReviewGuidelines(cwd),
     ]);
 
+    // The reviewer must do the review itself: the reviewer_spawn tool and the
+    // review skill both advertise this exact task, and a delegated report
+    // breaks loop fixing, which only reads the last assistant message.
+    const SELF_REVIEW_INSTRUCTIONS =
+        "Perform this review yourself in this session; do not delegate it to a subagent.";
+
     // Combine the review rubric with the specific prompt
-    let fullPrompt = `${REVIEW_RUBRIC}\n\n---\n\nPlease perform a code review with the following focus:\n\n${prompt}`;
+    let fullPrompt = `${SELF_REVIEW_INSTRUCTIONS}\n\n${REVIEW_RUBRIC}\n\n---\n\nPlease perform a code review with the following focus:\n\n${prompt}`;
 
     if (reviewCustomInstructions) {
         fullPrompt += `\n\nShared custom review instructions (applies to all reviews):\n\n${reviewCustomInstructions}`;
