@@ -6,34 +6,34 @@ import { fuzzyFilter, type AutocompleteItem } from "@earendil-works/pi-tui";
 
 // ─── Mode definitions ────────────────────────────────────────────
 
-interface HfiMode {
+interface HandoffMode {
 	value: string; // flag spelling, e.g. "--fork"; parsed by exact match only
 	label: string; // completion list title (the flag itself)
 	description: string; // one-line completion hint
 	directive: string; // instruction appended after the task text
 }
 
-const MODES: HfiMode[] = [
+const MODES: HandoffMode[] = [
 	{
 		value: "--fork",
 		label: "--fork",
 		description: "Fork subagent, inherits this whole conversation",
 		directive:
-			"hand the work above to one fork subagent to implement it now, no wait; end your turn right after the spawn",
+			"hand the work above to one fork subagent and do it now, no wait; end your turn right after the spawn",
 	},
 	{
 		value: "--fresh",
 		label: "--fresh",
 		description: "Fresh subagent, independent root with no inherited context",
 		directive:
-			"hand the work above to one fresh subagent to implement it now, no wait; end your turn right after the spawn",
+			"hand the work above to one fresh subagent and do it now, no wait; end your turn right after the spawn",
 	},
 	{
 		value: "--worktree",
 		label: "--worktree",
 		description: "Worktree task, isolated git worktree, fire and forget",
 		directive:
-			"hand the work above to one worktree task to implement it now; end your turn right after the dispatch returns",
+			"hand the work above to one worktree task to do it now; end your turn right after the dispatch returns",
 	},
 ];
 
@@ -44,23 +44,23 @@ const MODE_FLAGS = MODES.map((m) => m.value).join(" | ");
 
 // An empty task means "the work above" is the conversation itself;
 // the directive goes out alone with no leading "; ".
-function buildPrompt(mode: HfiMode, task: string): string {
+function buildPrompt(mode: HandoffMode, task: string): string {
 	return [task.trim(), mode.directive].filter(Boolean).join("; ");
 }
 
 // ─── Argument parsing ────────────────────────────────────────────
 
 /**
- * Grammar: /hfi [--fork|--fresh|--worktree] [task text].
+ * Grammar: /handoff-subagent [--fork|--fresh|--worktree] [task text].
  * Strict: the FIRST token must equal a flag string exactly (case-sensitive,
  * no abbreviations; "--fo", "-fork", "--Fork" are all task text). A flag in
  * any other position stays task text. No flag defaults to --fork with the
  * whole argument text as the task, so print/JSON mode needs no special
  * case and no menu exists.
  */
-export function parseHfiArgs(
+export function parseHandoffArgs(
 	args: string,
-): { mode: HfiMode; task: string } {
+): { mode: HandoffMode; task: string } {
 	const trimmed = args.trim();
 	const first = trimmed.split(/\s+/)[0] ?? "";
 	const mode = MODES.find((m) => m.value === first);
@@ -71,10 +71,10 @@ export function parseHfiArgs(
 // ─── Extension registration ──────────────────────────────────────
 
 export default function (pi: ExtensionAPI) {
-	pi.registerCommand("hfi", {
-		description: `Handoff for impl: dispatch the work above to a subagent now: [${MODE_FLAGS}] [task]; empty task = the work above; --fork default; ends turn after spawn`,
+	pi.registerCommand("handoff-subagent", {
+		description: `Handoff to a subagent, fire-and-forget: [${MODE_FLAGS}] [task]; empty task = the work above; --fork default; ends my turn after the spawn`,
 		getArgumentCompletions: (prefix: string): AutocompleteItem[] | null => {
-			const toCompletion = (mode: HfiMode) => ({
+			const toCompletion = (mode: HandoffMode) => ({
 				value: mode.value,
 				label: mode.label,
 				description: mode.description,
@@ -84,7 +84,7 @@ export default function (pi: ExtensionAPI) {
 			return matches.length ? matches.map(toCompletion) : null;
 		},
 		handler: async (args: string, ctx: ExtensionCommandContext) => {
-			const { mode, task } = parseHfiArgs(args);
+			const { mode, task } = parseHandoffArgs(args);
 			// pi executes extension commands immediately even while streaming,
 			// but sendUserMessage without deliverAs throws then (prompt silently
 			// dropped); compaction throws even earlier. waitForIdle covers both.

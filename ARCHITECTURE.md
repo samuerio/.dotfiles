@@ -17,10 +17,13 @@ IDE 级编辑能力，集成 `telescope`/`fzf` 搜索与 `opencode.nvim` AI 工�
 
 pi coding agent 的自定义 TypeScript 扩展集，仓库中除 `nvim/` 外最活跃的子系统。按职责分组：
 会话编排与交接（`continue`、`session-search`（search_sessions 工具 + /search-sessions 面板：browse 模式列出
-全部会话、Enter 注入代表命中、ctrl+e 追加会话引用、ctrl+o markdown 全文预览（n/N 匹配导航，不做内联高亮））、`handoff`、`use-subagent`（/use-subagent
-[--fork|--fresh|--auto] [task]：委托分发命令，无 flag 默认 --fresh，吸收原 prompts 的 fork-subagent/use-subagent 模板）、`session-breakdown`、`worktree-task`（worktree 隔离派发：
+全部会话、Enter 注入代表命中、ctrl+e 追加会话引用、ctrl+o markdown 全文预览（n/N 匹配导航，不做内联高亮））、`handoff`、
+`handoff-subagent`（/handoff-subagent [--fork|--fresh|--worktree] [task]：把上面的工作交给一个 subagent 去做并
+立刻结束本轮（fire-and-forget），无 flag 默认 --fork，--worktree 走 worktree_task）、`use-subagent`（/use-subagent
+[--fork|--fresh|--auto|--max] [task]：委托分发命令，无 flag 默认 --fresh，吸收原 prompts 的 fork-subagent/use-subagent 模板）、`session-breakdown`、`worktree-task`（worktree 隔离派发：
 fresh git worktree（branch = alias）+ tmux 子会话 + `.pi/worktree-tasks/tasks/` 任务注册表 + 结果回报）、`tmux-split-fork`、
-`goal`（目标驱动自动迭代：`/goal` 命令族 + agent_settled 续跑循环 + worker 模型无工具 verifier 判定完成）、
+`goal`（目标驱动自动迭代：`/goal` 命令族 + agent_settled 续跑循环 + 父模型同身份的内存 fork 无工具 verifier
+判定完成（复用父请求前缀字节以命中 prompt cache，不走 worker pin））、
 `loop`（定时任务：`/loop [interval] <prompt>` 命令 + loop_create/loop_list/loop_delete 模型工具，
 任务存 `.pi/loop-tasks.json`，1s 自调度 tick 链按 cron 的下次触发时间到点后
 通过 sendMessage 注入当前会话；`.pi/loop-tasks.lock` owner lease（会话身份 +
@@ -70,8 +73,9 @@ lib 分层：`lib/` 供多个扩展共用，禁止 import `extensions/`；扩展
 共享介质是磁盘（`archive.db`、被搬走的 .jsonl 本身），因为 pi 用 jiti 且 `moduleCache: false` 加载扩展，
 每个扩展各有一份模块实例，跨扩展的模块状态（哪怕是 `lib/` 里的一个变量）在消费方永远是 undefined。
 扩展间共享的非扩展模块放在 `lib/` 子目录（`lib/worker.ts`：从 modes.json 解析当前激活模式的
-`roles.subagents` pin（provider/model/thinkingLevel），供 `answer`、`handoff`、`compact-worker` 与 `goal` 的
-verifier 发起一次性 LLM 请求时使用；`lib/session-common.ts`：session JSONL 解析管线（读/解析分离：readSessionText 供预滤、
+`roles.subagents` pin（provider/model/thinkingLevel），供 `answer`、`handoff`、`compact-worker` 与 `inline`
+发起一次性 LLM 请求时使用（`schedule/routing.ts` 只镜像它的解析规则，因为该目录的裸 node 文件不能 import
+扩展目录）；`lib/session-common.ts`：session JSONL 解析管线（读/解析分离：readSessionText 供预滤、
 parseSessionText 供解析），供 `read-session` 与 `session-search` 共用；
 `lib/session-preview.ts`：满屏会话预览 overlay（逐项懒渲染 + 滚动/细节档）+ read_session 风格转录格式化，
 供 `session-search`（ctrl+o 全文预览）、`worktree-task`（preview 动作）与 `schedule`（run 会话预览）共用，
@@ -82,7 +86,9 @@ ctrl+o 预览子类封装（pickSession），供 `worktree-task` 挑选会话；
 `lib/review-target.ts`：ReviewTarget 模型 + git 基础设施
 （merge base、分支/提交列表、PR checkout）+ preset 选择器（可选附加项）+ 直参解析，
 供 `review` 与 `security-review` 共用，两命令各自持有 rubric 与会话机制）；`lib/clipboard.ts`
-提供剪贴板写入（`copy-session` 共用，不可用时回落为提示文本手工复制）。
+提供剪贴板写入（`copy-session` 共用，不可用时回落为提示文本手工复制）；`lib/pi-invocation.ts`
+提供重新拉起 pi CLI 的 argv 前缀与 POSIX 单引号转义，是 `worktree-task` 与 `tmux-split-fork` 的
+唯一来源（两者原本各有一份逐字副本，子进程与 tmux pane 的启动方式一旦分叉就会两边都错）。
 另有两个内嵌 fork：`pi-memory/`（counterposition/pi-memory 的本地 fork，GPL-3.0：memory_search/
 memory_write/memory_move 工具 + /memory、/remember、/forget 命令，数据根为 `pi/agent/memory/`，
 搜索带 CJK 匹配本地修改）与 `pi-web-search/`（同上游 fork，web_search/web_fetch 工具，暂无本地修改）。
@@ -120,8 +126,8 @@ agent 全局设置（不再使用 `packages` 声明第三方扩展包，`package
 `extensions/subagent-manager/` submodule 提供（`task`/`finder`/`oracle`/`librarian` 四个工具）；
 `telegram.json` 配置 Telegram bot
 远程交互通道；`auth.json` 管理 API 密钥；`trust.json` 记录项目信任状态；`prompts/` 存放可复用
-提示词模板，现为子代理协作模板集（`ask-oracle`、`steer-subagent`、
-`teach-me` 等）加 `clarify`/`summary` 等命令模板。
+提示词模板，现为子代理协作模板集（`ask-oracle`、`give-choices`、
+`teach-me` 等）加 `clarify`/`summary`/`condense` 等命令模板。
 `AGENTS.md` 定义 agent 行为规范；`models-store.json` 为模型清单的运行时存储（gitignore）。
 `sessions/`、`archive/`（session-search 归档落盘处）、`memory/`（pi-memory 数据根：global/ 与 projects/）、
 `git/`、`npm/node_modules/` 与 `bin/`（pi 自己下载的 `fd` 等工具二进制）为运行时与工具产物，随使用生成
@@ -133,9 +139,10 @@ agent 全局设置（不再使用 `packages` 声明第三方扩展包，`package
 一样属于本机运行产物，已 gitignore。
 
 **API Boundary:** `models.json` 是 provider/模型清单的唯一来源，扩展不直接读取；`modes.json` 的
-`roles.subagents` pin 由 `answer`、`handoff`、`compact-worker` 与 `goal` 经 `lib/worker.ts` 读取，
-用于发起一次性 LLM 请求。子代理运行时与 session 查看工具均为本地 `extensions/`
-顶层扩展与 `lib/` 共享模块（`lib/session-common.ts`、`lib/session-preview.ts`、`lib/worker.ts`、`lib/review-target.ts`），
+`roles.subagents` pin 由 `answer`、`handoff`、`compact-worker` 与 `inline` 经 `lib/worker.ts` 读取，
+用于发起一次性 LLM 请求（`goal` 的 verifier 不走这条路径，见上）。子代理运行时与 session 查看工具均为本地 `extensions/`
+顶层扩展与 `lib/` 共享模块（`lib/session-common.ts`、`lib/session-preview.ts`、`lib/worker.ts`、
+`lib/review-target.ts`、`lib/pi-invocation.ts`），
 不与本地其他扩展源码混写。
 
 ### `agents/skills/`
