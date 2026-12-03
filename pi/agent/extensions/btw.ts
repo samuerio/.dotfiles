@@ -201,6 +201,11 @@ function joinTextParts(parts: unknown): string {
 		.trim();
 }
 
+/** Message of a thrown value, for status rows and notifications. */
+function errorText(error: unknown): string {
+	return error instanceof Error ? error.message : String(error);
+}
+
 /**
  * Side-session message events carry an AgentMessage union: the agent loop emits
  * message_start/message_end for user messages and tool results too, so nothing
@@ -255,9 +260,15 @@ function fillViewport(lines: string[], width: number, height: number): string[] 
 	return result;
 }
 
-/** Side padding keeps headings, bodies, tool bands and chrome off the hard
- * terminal edge; fillViewport clips and right-pads the rest. */
+/** Side padding keeps the chrome rows (header, hint, status, input) off the hard
+ * terminal edge; body rows are inset by indentBody instead, so that a user
+ * message band can still bleed. fillViewport clips and right-pads the rest. */
 const pad2 = (lines: string[]): string[] => lines.map((line) => (line ? ` ${line} ` : " "));
+
+/** Body rows other than the question band: the band bleeds to both terminal
+ * edges the way pi's main transcript renders a user message, so every other body
+ * row keeps the overlay's one-column side padding by prefixing a single space. */
+const indentBody = (lines: string[]): string[] => lines.map((line) => ` ${line}`);
 
 /** ANSI-aware wrapping for plain text (flush-left, no padding per BTW spec). */
 function wrapPlain(value: string, width: number): string[] {
@@ -295,6 +306,35 @@ function markdownToLines(value: string, width: number, theme: BtwTheme, thinking
 	}
 }
 
+/**
+ * A question as pi's main transcript renders a user message: markdown body on a
+ * `userMessageBg` band with `userMessageText`, one tinted padding row above and
+ * below. Reusing the same Markdown call keeps the block identical, including
+ * wrapping and the full-width background; themes whose tokens resolve to ""
+ * (system) degrade to plain padded text. Rendered at the body width, so the
+ * overlay's side padding leaves a one-column gutter around the band.
+ */
+function questionToLines(value: string, width: number, theme: BtwTheme): string[] {
+	const safe = stripUnsafeTerminalText(value).slice(0, TRANSCRIPT_TEXT_LIMIT);
+	if (!safe.trim()) return [];
+	try {
+		const md = new Markdown(
+			safe,
+			1,
+			1,
+			mdTheme,
+			{
+				color: (v) => theme.fg("userMessageText", v),
+				bgColor: (v) => theme.bg("userMessageBg", v),
+			},
+			{ preserveOrderedListMarkers: true, preserveBackslashEscapes: true },
+		);
+		return md.render(Math.max(1, width));
+	} catch {
+		return wrapPlain(value, width);
+	}
+}
+
 type ThreadItemCacheEntry = {
 	width: number;
 	tools: ToolCallInfo[];
@@ -305,27 +345,30 @@ const NO_TOOLS: ToolCallInfo[] = [];
 let transcriptCache = new WeakMap<BtwDetails, ThreadItemCacheEntry>();
 
 /**
- * One Q&A turn as rhythm rows: `you` heading + question, blank line,
- * `assistant` heading + this turn's tool boxes + markdown answer, blank line.
- * Flush-left, no padding.
+ * One Q&A turn as rhythm rows: the question's tinted band bleeding to both
+ * edges, then a blank row, this turn's tool boxes and markdown answer inset by
+ * one column on each side, then a blank row. No role labels: the band is the
+ * only full-width row, so everything else reads as the assistant's, exactly like
+ * pi's main transcript.
  */
 function renderThreadItem(item: BtwDetails, theme: BtwTheme, width: number, tools: ToolCallInfo[]): string[] {
 	const cached = transcriptCache.get(item);
 	if (cached && cached.width === width && cached.tools === tools) {
 		return cached.lines;
 	}
+	const contentWidth = Math.max(1, width - 2);
 	// Agent-manager semantics: detail cycles affect only thinking and tool boxes;
 	// question/answer text renders full at every level. Tool snapshots are
 	// immutable, so identity is a sufficient key; cycleTranscriptDetail() drops
 	// this cache when the detail level changes.
 	const lines: string[] = [
-		theme.fg("accent", "you"),
-		...wrapPlain(item.question, width),
-		"",
-		theme.fg("accent", "assistant"),
-		...renderToolInfos(tools, width),
-		...markdownToLines(item.answer, width, theme),
-		"",
+		...questionToLines(item.question, width, theme),
+		...indentBody([
+			"",
+			...renderToolInfos(tools, contentWidth),
+			...markdownToLines(item.answer, contentWidth, theme),
+			"",
+		]),
 	];
 	transcriptCache.set(item, { width, tools, lines });
 	return lines;
@@ -335,9 +378,9 @@ function renderThreadItem(item: BtwDetails, theme: BtwTheme, width: number, tool
  * Collapse a rendered answer/thinking block to three rendered rows. Works on
  * rendered output (not source) so markdown structure stays intact per row.
  */
-function collapseRendered(lines: string[], theme: BtwTheme, ellipsis: string): string[] {
+function collapseRendered(lines: string[], theme: BtwTheme): string[] {
 	if (lines.length <= BTW_PREVIEW_ROWS) return lines;
-	return [...lines.slice(0, BTW_PREVIEW_ROWS), theme.fg("dim", ellipsis)];
+	return [...lines.slice(0, BTW_PREVIEW_ROWS), theme.fg("dim", "...")];
 }
 
 /**
@@ -566,7 +609,11 @@ function hideSummarizing(ctx: ExtensionContext | ExtensionCommandContext): void 
 	ctx.ui.setWidget("btw-summary", undefined);
 }
 
-function notify(ctx: ExtensionContext | ExtensionCommandContext, message: string, level: "info" | "warning" | "error"): void {
+function notify(
+	ctx: ExtensionContext | ExtensionCommandContext,
+	message: string,
+	level: "info" | "warning" | "error",
+): void {
 	if (ctx.hasUI) {
 		ctx.ui.notify(message, level);
 	}
@@ -698,11 +745,14 @@ class BtwOverlay extends Container implements Focusable {
 		// Fullscreen cover: pi composites exactly these rows over the main
 		// transcript, so the component owns the height via its line count.
 		const height = Math.max(1, this.tui.terminal.rows);
-		// pad2 owns the left- and right-most columns, so content renders at
-		// width-2; a wider row would lose its last cell when fillViewport clips.
+		// pad2 owns the left- and right-most columns of the chrome rows, so chrome
+		// renders at width-2; a wider row would lose its last cell when
+		// fillViewport clips. Body rows are already final: the transcript renders at
+		// the full width and insets its own non-band rows (indentBody), which is
+		// what lets a user message band bleed to both terminal edges.
 		const columns = Math.max(1, width - 2);
 
-		this.content = this.getTranscript(columns, this.theme);
+		this.content = this.getTranscript(width, this.theme);
 
 		const status = this.getStatus();
 		const header = this.theme.bold(this.theme.fg("accent", "BTW side chat"));
@@ -728,22 +778,21 @@ class BtwOverlay extends Container implements Focusable {
 		const bodyHeight = height - (breathing ? 6 : 4);
 		// Layout before slicing: with viewportHeight 0, follow-end silently no-ops.
 		this.scroll.updateLayout(this.content.length, bodyHeight, () => this.tui.requestRender());
-		const body = this.scroll.render(columns).slice(this.scroll.scrollTop, this.scroll.scrollTop + bodyHeight);
+		const body = this.scroll.render(width).slice(this.scroll.scrollTop, this.scroll.scrollTop + bodyHeight);
 		while (body.length < bodyHeight) body.push("");
 
-		// pad2 is per-row, so padding the composed rows equals padding each segment;
-		// these rows fill the slot exactly and fillViewport clips and right-pads.
+		// pad2 is per-row and now applies to chrome only: body rows are already final
+		// width, so padding them would shift a band off the left edge. These rows
+		// fill the slot exactly and fillViewport clips and right-pads.
 		const breathingRow = breathing ? [""] : [];
 		const rows = [
-			header,
-			...breathingRow,
+			...pad2([header]),
+			...pad2(breathingRow),
 			...body,
-			...breathingRow,
-			statusLine,
-			hintLine,
-			inputLine,
+			...pad2(breathingRow),
+			...pad2([statusLine, hintLine, inputLine]),
 		];
-		return fillViewport(pad2(rows), width, height);
+		return fillViewport(rows, width, height);
 	}
 }
 
@@ -769,7 +818,7 @@ export default function (pi: ExtensionAPI) {
 				continue;
 			}
 			const rendered = markdownToLines(thinkingText, width, theme, true);
-			lines.push(...(transcriptDetail === "full" ? rendered : collapseRendered(rendered, theme, "...")));
+			lines.push(...(transcriptDetail === "full" ? rendered : collapseRendered(rendered, theme)));
 		}
 		return lines;
 	}
@@ -778,14 +827,15 @@ export default function (pi: ExtensionAPI) {
 		try {
 			return getTranscriptLinesInner(width, theme);
 		} catch (error) {
-			return [theme.fg("error", `Render error: ${error instanceof Error ? error.message : String(error)}`)];
+			return [theme.fg("error", `Render error: ${errorText(error)}`)];
 		}
 	}
 
 	function getTranscriptLinesInner(width: number, theme: BtwTheme): string[] {
 		if (thread.length === 0 && !pendingQuestion) {
-			return [theme.fg("dim", "No BTW messages yet. Type a question below.")];
+			return indentBody([theme.fg("dim", "No BTW messages yet. Type a question below.")]);
 		}
+		const contentWidth = Math.max(1, width - 2);
 
 		const lines: string[] = [];
 		for (const item of thread) {
@@ -796,39 +846,41 @@ export default function (pi: ExtensionAPI) {
 				lines.push(...renderThreadItem(item, theme, width, threadTools.get(item) ?? NO_TOOLS));
 			} catch (error) {
 				const label = stripUnsafeTerminalText(item.question).slice(0, 40);
-				lines.push(theme.fg("error", `[render error: ${label}] ${error instanceof Error ? error.message : String(error)}`));
+				lines.push(...indentBody([theme.fg("error", `[render error: ${label}] ${errorText(error)}`)]));
 			}
 		}
 
 		if (pendingQuestion) {
-			lines.push(theme.fg("accent", "you"), ...wrapPlain(pendingQuestion, width), "");
+			lines.push(...questionToLines(pendingQuestion, width, theme));
 
 			if (pendingError) {
 				// The calls that ran before the throw stay visible above the error,
 				// so a failure after N tools is diagnosable from the transcript.
 				lines.push(
-					theme.fg("error", "assistant"),
-					...failedTools.map((tool) =>
-						theme.fg("error", `  ✗ ${stripUnsafeTerminalText(tool.toolName)} (${tool.toolCallId})`),
-					),
-					...wrapPlain(`✗ ${pendingError}`, width).map((line) => theme.fg("error", line)),
+					...indentBody([
+						"",
+						...failedTools.map((tool) =>
+							theme.fg("error", `  ✗ ${stripUnsafeTerminalText(tool.toolName)} (${tool.toolCallId})`),
+						),
+						...wrapPlain(`✗ ${pendingError}`, contentWidth).map((line) => theme.fg("error", line)),
+					]),
 				);
 				return lines;
 			}
 
-			const thinkingLines = renderPendingThinking(width, theme);
-			const toolLines = renderToolInfos(pendingToolCalls, width);
-			const answerLines = pendingAnswer ? markdownToLines(pendingAnswer, width, theme) : [];
+			const thinkingLines = renderPendingThinking(contentWidth, theme);
+			const toolLines = renderToolInfos(pendingToolCalls, contentWidth);
+			const answerLines = pendingAnswer ? markdownToLines(pendingAnswer, contentWidth, theme) : [];
 			const bodyLines = [...thinkingLines, ...toolLines, ...answerLines];
 			if (bodyLines.length > 0) {
-				lines.push(theme.fg("accent", "assistant"), ...bodyLines);
+				lines.push(...indentBody(["", ...bodyLines]));
 			} else {
-				lines.push(theme.fg("dim", "…"));
+				lines.push(...indentBody(["", theme.fg("dim", "…")]));
 			}
 		}
 
 		// Trim trailing empty line
-		while (lines.length > 0 && lines[lines.length - 1] === "") {
+		while (lines.length > 0 && lines[lines.length - 1].trim() === "") {
 			lines.pop();
 		}
 		return lines;
@@ -968,7 +1020,7 @@ export default function (pi: ExtensionAPI) {
 	 * keeps the parent id. (Native api.anthropic.com threads are the one
 	 * per-session state a shared id could disturb; that endpoint is unused.)
 	 */
-	function buildSideSessionManager(ctx: ExtensionCommandContext, model: NonNullable<ExtensionCommandContext["model"]>): SessionManager {
+	function buildSideSessionManager(ctx: ExtensionCommandContext): SessionManager {
 		// Every entry is copied, orphaned probe entries included. Dropping them
 		// would leave their children pointing at a missing parent, and the path
 		// walk stops at a dangling parentId, silently truncating the very prefix
@@ -1064,14 +1116,11 @@ export default function (pi: ExtensionAPI) {
 			powershell: () => createPowerShellTool(cwd),
 		};
 		const allTools = pi.getAllTools();
-		const liveByname = new Map(allTools.map((tool) => [tool.name, tool]));
+		const liveByName = new Map(allTools.map((tool) => [tool.name, tool]));
 		const active = pi.getActiveTools();
-		if (active.length === 0) {
-			return [];
-		}
 		const definitions: ToolDefinition[] = [];
 		for (const name of active) {
-			const info = liveByname.get(name);
+			const info = liveByName.get(name);
 			if (!info) {
 				continue;
 			}
@@ -1242,6 +1291,12 @@ export default function (pi: ExtensionAPI) {
 		return probeAttempt !== null && probeToken.getStore() === probeAttempt.token;
 	}
 
+	/** The probe attempt whose own turn is already running, if any: the handlers
+	 * below act on the probe's request only through this narrowing. */
+	function activeProbeAttempt(): ProbeAttempt | null {
+		return probeAttempt !== null && probeAttempt.phase === "running" && isProbeRun() ? probeAttempt : null;
+	}
+
 	function settleProbe(attempt: ProbeAttempt, prompt: string | null): void {
 		if (attempt.settled) {
 			return;
@@ -1328,7 +1383,7 @@ export default function (pi: ExtensionAPI) {
 	});
 
 	pi.on("turn_start", (_event, ctx) => {
-		if (probeAttempt === null || probeAttempt.phase !== "running" || !isProbeRun()) {
+		if (!activeProbeAttempt()) {
 			return;
 		}
 		// Abort here, not at before_provider_request: preparation continues past
@@ -1337,8 +1392,9 @@ export default function (pi: ExtensionAPI) {
 	});
 
 	pi.on("context_with_system", (event, ctx) => {
-		if (probeAttempt !== null && probeAttempt.phase === "running" && isProbeRun()) {
-			probeAttempt.prompt ??= ctx.getSystemPrompt();
+		const probe = activeProbeAttempt();
+		if (probe) {
+			probe.prompt ??= ctx.getSystemPrompt();
 			return;
 		}
 		// A real request just read its prompt: those exact bytes are what the
@@ -1360,30 +1416,32 @@ export default function (pi: ExtensionAPI) {
 	});
 
 	pi.on("message_start", (event) => {
-		if (probeAttempt === null || probeAttempt.phase !== "running" || !isProbeRun()) {
+		const probe = activeProbeAttempt();
+		if (!probe) {
 			return;
 		}
 		if (event.message.role === "user") {
 			// Only the run's first user message is the probe prompt: a message
 			// delivered while the run starts (a loop job, a queued send) is not ours.
-			if (probeAttempt.promptSeen) {
+			if (probe.promptSeen) {
 				return;
 			}
-			probeAttempt.promptSeen = true;
+			probe.promptSeen = true;
 		} else if (event.message.role !== "assistant") {
 			return;
 		}
-		probeAttempt.identities.push({ role: event.message.role, timestamp: event.message.timestamp });
+		probe.identities.push({ role: event.message.role, timestamp: event.message.timestamp });
 	});
 
 	pi.on("message_end", (event) => {
-		if (probeAttempt === null || probeAttempt.phase !== "running" || !isProbeRun()) {
+		const probe = activeProbeAttempt();
+		if (!probe) {
 			return;
 		}
 		const message = event.message;
 		if (message.role === "user") {
 			// Blank only the prompt this probe created; anything else stays intact.
-			const mine = probeAttempt.identities.some(
+			const mine = probe.identities.some(
 				(identity) => identity.role === "user" && identity.timestamp === message.timestamp,
 			);
 			return mine ? { message: { ...message, content: [] } } : undefined;
@@ -1404,13 +1462,14 @@ export default function (pi: ExtensionAPI) {
 		// Omit the probe's own entries from every later projection, so neither the
 		// parent's next request nor the fork's replayed prefix sees them.
 		const edits: ContextEditEntryDraft[] = [];
-		if (probeAttempt !== null && probeAttempt.phase === "running" && isProbeRun()) {
+		const probe = activeProbeAttempt();
+		if (probe) {
 			for (const { sourceEntry, messages } of event.context.contextEntries) {
 				if (sourceEntry.type !== "message" || messages.length === 0) {
 					continue;
 				}
 				const message = sourceEntry.message;
-				const mine = probeAttempt.identities.some(
+				const mine = probe.identities.some(
 					(identity) => identity.role === message.role && identity.timestamp === message.timestamp,
 				);
 				if (mine) {
@@ -1432,12 +1491,12 @@ export default function (pi: ExtensionAPI) {
 			return;
 		}
 		restoreWorkingRow(ctx);
-		const attempt = probeAttempt;
-		if (attempt === null || attempt.phase !== "running") {
+		const probe = activeProbeAttempt();
+		if (!probe) {
 			return;
 		}
 		probeAttempt = null;
-		settleProbe(attempt, attempt.prompt);
+		settleProbe(probe, probe.prompt);
 	});
 
 	async function createSideSession(ctx: ExtensionCommandContext, contentLeafId: string | null): Promise<SideSessionRuntime | null> {
@@ -1452,10 +1511,6 @@ export default function (pi: ExtensionAPI) {
 			{ ...pi.getSettings(), cacheWarming: "off" },
 			{ projectTrusted: ctx.isProjectTrusted() },
 		);
-		// The prompt the provider sees, not the idle render: per-run injections
-		// (memory sections, another extension's forced prompt) exist only inside a
-		// run, so read them from the probe run when one is safe to start, and
-		// accept the idle render otherwise.
 		// The prompt the provider sees, not the idle render: per-run injections
 		// (memory sections, another extension's forced prompt) exist only inside a
 		// run, so read the captured request bytes first, probe when none describe
@@ -1487,7 +1542,7 @@ export default function (pi: ExtensionAPI) {
 			throw new Error("BTW guard extension failed to load; refusing to create an unguarded side session.");
 		}
 
-		const sessionManager = buildSideSessionManager(ctx, model);
+		const sessionManager = buildSideSessionManager(ctx);
 
 		const { session } = await createAgentSession({
 			cwd: ctx.sessionManager.getCwd(),
@@ -1686,7 +1741,7 @@ export default function (pi: ExtensionAPI) {
 						tui,
 						theme,
 						keybindings,
-						(width, t) => getTranscriptLines(width, t),
+						getTranscriptLines,
 						() => overlayStatus,
 						(value) => {
 							void submitFromOverlay(ctx, value);
@@ -1736,7 +1791,7 @@ export default function (pi: ExtensionAPI) {
 				if (overlayRuntime === runtime) {
 					overlayRuntime = null;
 				}
-				notify(ctx, error instanceof Error ? error.message : String(error), "error");
+				notify(ctx, errorText(error), "error");
 			});
 	}
 
@@ -1816,7 +1871,7 @@ export default function (pi: ExtensionAPI) {
 			await resetThread();
 			notify(ctx, "Injected BTW summary into main chat.", "info");
 		} catch (error) {
-			notify(ctx, error instanceof Error ? error.message : String(error), "error");
+			notify(ctx, errorText(error), "error");
 		} finally {
 			// Sole owner of cleanup: covers the sideBusy early return and the catch path.
 			hideSummarizing(ctx);
@@ -1861,7 +1916,7 @@ export default function (pi: ExtensionAPI) {
 					} catch (error) {
 						// Teardown must not surface as an unhandled rejection in the
 						// fire-and-forget path; the tail still has to be settled.
-						console.warn(`BTW: side session teardown failed (${error instanceof Error ? error.message : String(error)})`);
+						console.warn(`BTW: side session teardown failed (${errorText(error)})`);
 					} finally {
 						await settleRun(dying);
 					}
@@ -2004,7 +2059,7 @@ export default function (pi: ExtensionAPI) {
 			if (run.cancelled) {
 				return;
 			}
-			const message = error instanceof Error ? error.message : String(error);
+			const message = errorText(error);
 			pendingError = message;
 			// Keep which calls ran (frozen as errored) for the error view; drop
 			// raw pending references and their volatile render cache.
