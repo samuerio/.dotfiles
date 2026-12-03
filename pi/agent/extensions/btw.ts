@@ -32,10 +32,12 @@ import { randomUUID } from "node:crypto";
 import { type AssistantMessage, type Message, type ThinkingLevel as AiThinkingLevel } from "@earendil-works/pi-ai";
 import {
 	Container,
-	Input,
+	CURSOR_MARKER,
+	Editor,
 	Key,
 	Markdown,
 	matchesKey,
+	renderFakeCursor,
 	truncateToWidth,
 	visibleWidth,
 	type Focusable,
@@ -129,6 +131,7 @@ type OverlayRuntime = {
 	close?: () => void;
 	finish?: () => void;
 	setDraft?: (value: string) => void;
+	addToHistory?: (value: string) => void;
 	closed?: boolean;
 };
 
@@ -217,14 +220,8 @@ function asAssistantMessage(message: unknown): AssistantMessage | null {
 }
 
 function getLastAssistantMessage(session: AgentSession): AssistantMessage | null {
-	for (let i = session.state.messages.length - 1; i >= 0; i--) {
-		const message = session.state.messages[i];
-		if (message.role === "assistant") {
-			return message as AssistantMessage;
-		}
-	}
-
-	return null;
+	const message = session.state.messages.findLast((entry) => entry.role === "assistant");
+	return message ? (message as AssistantMessage) : null;
 }
 
 // ---------------------------------------------------------------------------
@@ -263,12 +260,16 @@ function fillViewport(lines: string[], width: number, height: number): string[] 
 /** Side padding keeps the chrome rows (header, hint, status, input) off the hard
  * terminal edge; body rows are inset by indentBody instead, so that a user
  * message band can still bleed. fillViewport clips and right-pads the rest. */
-const pad2 = (lines: string[]): string[] => lines.map((line) => (line ? ` ${line} ` : " "));
+function pad2(lines: string[]): string[] {
+	return lines.map((line) => (line ? ` ${line} ` : " "));
+}
 
 /** Body rows other than the question band: the band bleeds to both terminal
  * edges the way pi's main transcript renders a user message, so every other body
  * row keeps the overlay's one-column side padding by prefixing a single space. */
-const indentBody = (lines: string[]): string[] => lines.map((line) => ` ${line}`);
+function indentBody(lines: string[]): string[] {
+	return lines.map((line) => ` ${line}`);
+}
 
 /** ANSI-aware wrapping for plain text (flush-left, no padding per BTW spec). */
 function wrapPlain(value: string, width: number): string[] {
@@ -331,7 +332,7 @@ function questionToLines(value: string, width: number, theme: BtwTheme): string[
 		);
 		return md.render(Math.max(1, width));
 	} catch {
-		return wrapPlain(value, width);
+		return wrapPlain(safe, width);
 	}
 }
 
@@ -559,6 +560,7 @@ function formatThread(thread: BtwDetails[]): string {
 		.map((item) => `User: ${item.question.trim()}\nAssistant: ${item.answer.trim()}`)
 		.join("\n\n---\n\n");
 }
+
 // --- Summarizing feedback: editor-adjacent widget (pi's own status zone) ---
 
 /** Braille spinner frames, mirroring pi's working-indicator examples. */
@@ -621,14 +623,24 @@ function notify(
 
 /** Status-row tone: idle is muted, a failure is an error, anything in flight warns. */
 function statusColor(status: string): "dim" | "error" | "warning" {
-	if (status.startsWith("Ready")) return "dim";
-	if (status.includes("cancelled")) return "dim";
+	if (status.startsWith("Ready") || status.includes("cancelled")) return "dim";
 	if (status.includes("failed")) return "error";
 	return "warning";
 }
 
+/** Composer rows the overlay is willing to spend: past this the question scrolls
+ * inside the composer instead of eating the transcript. */
+const COMPOSER_MAX_ROWS = 5;
+/** The editor pins its own window to max(5, floor(terminalRows * 0.3)) and offers
+ * no option for it, so the overlay hands it a stand-in TUI: at one row that floor
+ * is all it can get, which keeps the composer off the real terminal height. */
+const COMPOSER_STANDIN_ROWS = 1;
+const COMPOSER_PLACEHOLDER = "Type a side question…";
+/** Prompts kept for Up/Down recall, newest first. */
+const BTW_HISTORY_LIMIT = 50;
+
 class BtwOverlay extends Container implements Focusable {
-	private readonly input: Input;
+	private readonly input: Editor;
 	private readonly tui: TUI;
 	private readonly theme: BtwTheme;
 	private readonly keybindings: KeybindingsManager;
@@ -637,6 +649,8 @@ class BtwOverlay extends Container implements Focusable {
 	private readonly onSubmitCallback: (value: string) => void;
 	private readonly onDismissCallback: () => void;
 	private _focused = false;
+	/** pi's ctrl+c is a 500ms double press: clear first, exit on the repeat. */
+	private lastClearAt = 0;
 	private readonly scroll: ScrollView;
 	private content: string[] = [];
 
@@ -667,7 +681,28 @@ class BtwOverlay extends Container implements Focusable {
 		this.onSubmitCallback = onSubmit;
 		this.onDismissCallback = onDismiss;
 
-		this.input = new Input();
+		// The editor sizes its scroll window from the terminal height and takes no
+		// option for it, so it gets a stand-in TUI that pins the window to
+		// COMPOSER_MAX_ROWS no matter how tall the real terminal is.
+		this.input = new Editor(
+			{
+				terminal: { rows: COMPOSER_STANDIN_ROWS, cols: 80 },
+				requestRender: () => this.tui.requestRender(),
+			} as unknown as TUI,
+			{
+				// renderComposer() strips both border rows, so this colour never
+				// reaches the screen; the editor theme type still requires it.
+				borderColor: (text: string) => this.theme.fg("dim", text),
+				selectList: {
+					selectedPrefix: (text: string) => this.theme.fg("accent", text),
+					selectedText: (text: string) => this.theme.bold(text),
+					description: (text: string) => this.theme.fg("dim", text),
+					scrollInfo: (text: string) => this.theme.fg("dim", text),
+					noMatch: (text: string) => this.theme.fg("dim", text),
+				},
+			},
+			{ paddingX: 0, autocompleteMaxVisible: 0 },
+		);
 		this.scroll = new ScrollView(
 			{ render: () => this.content, invalidate() {} },
 			{ follow: "end", overscroll: "contain", scrollbar: "hidden" },
@@ -677,28 +712,39 @@ class BtwOverlay extends Container implements Focusable {
 			this.scroll.scrollToEnd();
 			this.onSubmitCallback(value);
 		};
-		this.input.onEscape = () => {
-			this.onDismissCallback();
-		};
+		// The editor has no escape callback (pi adds one on its own subclass); the
+		// overlay consumes esc/ctrl+c in handleInput before the editor sees it.
 	}
 
-	/** Half the visible body, at least one row: the ctrl+u/ctrl+d paging step. */
+	/** Half the visible body, at least one row: the PageUp/PageDown step. */
 	private halfPage(): number {
 		return Math.max(1, Math.floor(this.scroll.viewportHeight / 2));
 	}
 
 	handleInput(data: string): void {
-		if (this.keybindings.matches(data, "tui.select.cancel")) {
+		// ctrl+c mirrors pi's app.clear: clear the draft, and only leave on a second
+		// press inside the window. Esc stays the one-key exit.
+		if (this.keybindings.matches(data, "app.clear")) {
+			const now = Date.now();
+			if (now - this.lastClearAt < 500) {
+				this.onDismissCallback();
+				return;
+			}
+			this.setDraft("");
+			this.lastClearAt = now;
+			return;
+		}
+		if (matchesKey(data, Key.escape)) {
 			this.onDismissCallback();
 			return;
 		}
 
-		if (matchesKey(data, Key.ctrl("u"))) {
+		if (matchesKey(data, Key.pageUp)) {
 			this.scroll.scrollBy(-this.halfPage());
 			this.tui.requestRender();
 			return;
 		}
-		if (matchesKey(data, Key.ctrl("d"))) {
+		if (matchesKey(data, Key.pageDown)) {
 			this.scroll.scrollBy(this.halfPage());
 			// Paged back to the bottom: explicitly restore follow-end.
 			if (this.scroll.scrollTop >= Math.max(0, this.content.length - this.scroll.viewportHeight)) {
@@ -733,12 +779,60 @@ class BtwOverlay extends Container implements Focusable {
 	}
 
 	setDraft(value: string): void {
-		this.input.setValue(value);
+		// setText() leaves the cursor at column 0; re-inserting puts it after the
+		// restored draft, which is where the user stopped typing.
+		this.input.setText("");
+		if (value) {
+			this.input.insertTextAtCursor(value);
+		}
 		this.tui.requestRender();
 	}
 
 	getDraft(): string {
-		return this.input.getValue();
+		return this.input.getText();
+	}
+
+	/** Up/Down recall lives in the editor, which is rebuilt on every open. */
+	addToHistory(value: string): void {
+		this.input.addToHistory(value);
+	}
+
+	/**
+	 * Composer rows: a dim `> ` gutter on the first row and aligned continuation
+	 * rows after it. The editor brackets its text with two border rows and pads
+	 * every row to the width it was given, so the gutter is carved out of
+	 * `columns` rather than added on top, and the overlay draws its own chrome
+	 * instead of those borders.
+	 */
+	private renderComposer(columns: number, budget: number): string[] {
+		const gutterWidth = 2;
+		const bodyWidth = Math.max(1, columns - gutterWidth);
+		const prompt = this.theme.fg("dim", "> ");
+		const continuation = " ".repeat(gutterWidth);
+		const text = this.input.getText();
+		let rows: string[];
+		if (!text) {
+			// pi draws the cursor two ways: the hardware cursor at CURSOR_MARKER, or a
+			// reverse-video cell around the grapheme that follows it. The editor
+			// decorates its own rows; this row is ours, so it needs both, or terminals
+			// on the default fake-cursor path show no cursor at all.
+			const label = truncateToWidth(COMPOSER_PLACEHOLDER, bodyWidth, "…");
+			const head = [...label][0] ?? " ";
+			const rest = label.slice(head.length);
+			const marker = this.focused ? CURSOR_MARKER : "";
+			const cursorChar = this.focused ? renderFakeCursor(head) : head;
+			rows = [prompt + this.theme.fg("dim", marker + cursorChar + rest)];
+		} else {
+			// render() = [top border, ...text rows, bottom border]: only the middle
+			// survives, and the tail is kept when the row budget is smaller than the
+			// editor's own window.
+			rows = this.input
+				.render(bodyWidth)
+				.slice(1, -1)
+				.map((row, index) => (index === 0 ? prompt : continuation) + row);
+		}
+		const maxRows = Math.max(1, Math.min(COMPOSER_MAX_ROWS, Math.floor(budget)));
+		return rows.length > maxRows ? rows.slice(rows.length - maxRows) : rows;
 	}
 
 	override render(width: number): string[] {
@@ -757,40 +851,47 @@ class BtwOverlay extends Container implements Focusable {
 		const status = this.getStatus();
 		const header = this.theme.bold(this.theme.fg("accent", "BTW side chat"));
 		const followState = this.scroll.isFollowingEnd ? "following" : "scrolled";
-		const hint = `Enter submit · Esc close/cancel · ctrl+u/d page · ctrl+o view: ${transcriptDetail} · ${followState}`;
+		const hint = `Enter submit · shift+enter newline · Esc close · ctrl+c clear · pgup/pgdn page · ctrl+o view: ${transcriptDetail} · ${followState}`;
 		// Budgeted to columns: an overflowing hint would clip into the right pad
 		// column inside fillViewport and end flush against the terminal edge.
 		const hintLine = this.theme.fg("dim", truncateToWidth(hint, columns, "…"));
 		// Status text is never trusted (provider errors flow through it): one
-		// sanitized row so a newline cannot evict hint/input from the frame.
+		// sanitized row so a newline cannot evict hint/composer from the frame.
 		const statusLine = this.theme.fg(statusColor(status), wrapPlain(status, columns)[0] ?? "");
-		const inputLine = this.input.render(columns)[0] ?? "";
 
-		// Under four rows there is no body: the input survives, then the header, then the hint.
-		if (height === 1) return fillViewport(pad2([inputLine]), width, height);
-		if (height === 2) return fillViewport(pad2([header, inputLine]), width, height);
-		if (height === 3) return fillViewport(pad2([header, hintLine, inputLine]), width, height);
+		// Under four rows there is no body: the composer survives, then the header,
+		// then the hint.
+		if (height === 1) return fillViewport(pad2(this.renderComposer(columns, 1)), width, height);
+		if (height === 2) return fillViewport(pad2([header, ...this.renderComposer(columns, 1)]), width, height);
+		if (height === 3) {
+			return fillViewport(pad2([header, hintLine, ...this.renderComposer(columns, 1)]), width, height);
+		}
 
-		// Full layout spends six chrome rows (header, breathing blank, body,
-		// blank, status, hint+input); 4-7-row terminals drop the breathing rows
-		// so the input still fits and the body keeps >= 2 rows.
+		// Full layout spends header, [breathing], body, [breathing], status, hint and
+		// the composer; 4-7-row terminals drop the breathing rows so the body keeps
+		// at least one row.
 		const breathing = height >= 8;
-		const bodyHeight = height - (breathing ? 6 : 4);
+		const fixed = 3 + (breathing ? 2 : 0);
+		// The composer grows as the question wraps; the body gives up exactly those
+		// rows and never drops below one.
+		const composer = this.renderComposer(columns, Math.max(1, height - fixed - 1));
+		const bodyHeight = Math.max(0, height - fixed - composer.length);
 		// Layout before slicing: with viewportHeight 0, follow-end silently no-ops.
 		this.scroll.updateLayout(this.content.length, bodyHeight, () => this.tui.requestRender());
 		const body = this.scroll.render(width).slice(this.scroll.scrollTop, this.scroll.scrollTop + bodyHeight);
 		while (body.length < bodyHeight) body.push("");
 
-		// pad2 is per-row and now applies to chrome only: body rows are already final
-		// width, so padding them would shift a band off the left edge. These rows
-		// fill the slot exactly and fillViewport clips and right-pads.
+		// pad2 applies per row to chrome only: body rows are already final width, so
+		// padding them would shift a band off the left edge. These rows fill the slot
+		// exactly, and fillViewport clips and right-pads.
 		const breathingRow = breathing ? [""] : [];
 		const rows = [
 			...pad2([header]),
 			...pad2(breathingRow),
 			...body,
 			...pad2(breathingRow),
-			...pad2([statusLine, hintLine, inputLine]),
+			...pad2([statusLine, hintLine]),
+			...pad2(composer),
 		];
 		return fillViewport(rows, width, height);
 	}
@@ -800,6 +901,9 @@ export default function (pi: ExtensionAPI) {
 	let sideBusy = false;
 	let overlayStatus = "Ready";
 	let overlayDraft = "";
+	/** Composer prompts, newest first. The editor owns Up/Down navigation, but it is
+	 * rebuilt on every open, so the list has to outlive the component. */
+	const btwHistory: string[] = [];
 	let overlayRuntime: OverlayRuntime | null = null;
 	let activeSideSession: SideSessionRuntime | null = null;
 	let overlayRefreshTimer: ReturnType<typeof setTimeout> | null = null;
@@ -901,6 +1005,14 @@ export default function (pi: ExtensionAPI) {
 		}, 16);
 	}
 
+	/** Drop a queued throttled repaint; a dismissed overlay must not paint again. */
+	function cancelOverlayRefresh(): void {
+		if (overlayRefreshTimer) {
+			clearTimeout(overlayRefreshTimer);
+			overlayRefreshTimer = null;
+		}
+	}
+
 	function setOverlayStatus(status: string, throttled = false): void {
 		overlayStatus = status;
 		if (throttled) {
@@ -913,10 +1025,7 @@ export default function (pi: ExtensionAPI) {
 	function dismissOverlay(): void {
 		overlayRuntime?.close?.();
 		overlayRuntime = null;
-		if (overlayRefreshTimer) {
-			clearTimeout(overlayRefreshTimer);
-			overlayRefreshTimer = null;
-		}
+		cancelOverlayRefresh();
 	}
 
 	function setOverlayDraft(value: string): void {
@@ -940,10 +1049,7 @@ export default function (pi: ExtensionAPI) {
 		}
 		runtime.session.dispose();
 
-		if (overlayRefreshTimer) {
-			clearTimeout(overlayRefreshTimer);
-			overlayRefreshTimer = null;
-		}
+		cancelOverlayRefresh();
 	}
 
 	async function disposeSideSession(): Promise<void> {
@@ -981,14 +1087,9 @@ export default function (pi: ExtensionAPI) {
 		setOverlayStatus("Ready");
 		setOverlayDraft("");
 		const branch = ctx.sessionManager.getBranch();
-		let lastResetIndex = -1;
-		for (let i = 0; i < branch.length; i++) {
-			const entry = branch[i];
-			if (entry.type === "custom" && entry.customType === BTW_RESET_TYPE) {
-				lastResetIndex = i;
-			}
-		}
-
+		const lastResetIndex = branch.findLastIndex(
+			(entry) => entry.type === "custom" && entry.customType === BTW_RESET_TYPE,
+		);
 		for (const entry of branch.slice(lastResetIndex + 1)) {
 			if (entry.type !== "custom" || entry.customType !== BTW_ENTRY_TYPE) {
 				continue;
@@ -1363,6 +1464,13 @@ export default function (pi: ExtensionAPI) {
 		return startProbe(ctx);
 	}
 
+	/** Whether the probe recorded this message (role + timestamp) as one of its own. */
+	function probeRecordedMessage(probe: ProbeAttempt, message: { role: string; timestamp: number }): boolean {
+		return probe.identities.some(
+			(identity) => identity.role === message.role && identity.timestamp === message.timestamp,
+		);
+	}
+
 	pi.on("input", (event): InputEventResult | undefined => {
 		// Another extension's input transform may have rewritten the empty prompt;
 		// it carries no instructions, so keep it empty.
@@ -1441,10 +1549,7 @@ export default function (pi: ExtensionAPI) {
 		const message = event.message;
 		if (message.role === "user") {
 			// Blank only the prompt this probe created; anything else stays intact.
-			const mine = probe.identities.some(
-				(identity) => identity.role === "user" && identity.timestamp === message.timestamp,
-			);
-			return mine ? { message: { ...message, content: [] } } : undefined;
+			return probeRecordedMessage(probe, message) ? { message: { ...message, content: [] } } : undefined;
 		}
 		// The abort surfaces as an empty error message. Its wording differs per
 		// runtime and API, so key on the shape and never hide a real answer.
@@ -1469,10 +1574,7 @@ export default function (pi: ExtensionAPI) {
 					continue;
 				}
 				const message = sourceEntry.message;
-				const mine = probe.identities.some(
-					(identity) => identity.role === message.role && identity.timestamp === message.timestamp,
-				);
-				if (mine) {
+				if (probeRecordedMessage(probe, message)) {
 					edits.push({ type: "context_edit", targetId: sourceEntry.id, replacement: null });
 				}
 			}
@@ -1498,6 +1600,79 @@ export default function (pi: ExtensionAPI) {
 		probeAttempt = null;
 		settleProbe(probe, probe.prompt);
 	});
+
+	/** Mirror the side session's stream into the pending state the overlay renders. */
+	function trackSideSessionEvent(event: AgentSessionEvent): void {
+		if (!sideBusy || !pendingQuestion) {
+			return;
+		}
+
+		switch (event.type) {
+			case "message_start":
+			case "message_update":
+			case "message_end": {
+				// message_update carries the cumulative message — no delta work.
+				// event.message is an AgentMessage, not necessarily assistant.
+				const assistant = asAssistantMessage(event.message);
+				if (assistant) {
+					pendingAssistant = assistant;
+					const streamed = joinTextParts(assistant.content);
+					if (streamed) {
+						pendingAnswer = streamed;
+						pendingError = null;
+					}
+				}
+				setOverlayStatus(event.type === "message_end" ? "Finalizing side response..." : "Streaming side response...", true);
+				return;
+			}
+			case "tool_execution_start": {
+				try {
+					const toolCallId = event.toolCallId ?? "";
+					if (!toolCallId) {
+						return;
+					}
+					const toolName = event.toolName ?? "unknown";
+					const args = event.args;
+					// Pair by toolCallId end-to-end; concurrent same-name tools stay distinct.
+					const existing = pendingToolCalls.find((t) => t.toolCallId === toolCallId);
+					if (existing) {
+						existing.args = args;
+						existing.status = "running";
+					} else {
+						pendingToolCalls.push({
+							toolCallId,
+							toolName,
+							args,
+							result: undefined,
+							isError: false,
+							status: "running",
+						});
+					}
+					setOverlayStatus(`Running tool: ${toolName}...`, true);
+				} catch {
+					// Ignore tool tracking failures
+				}
+				return;
+			}
+			case "tool_execution_end": {
+				const toolCallId = event.toolCallId ?? "";
+				const tc = pendingToolCalls.find((t) => t.toolCallId === toolCallId);
+				if (tc) {
+					tc.result = event.result;
+					tc.isError = event.isError === true;
+					tc.status = tc.isError ? "error" : "done";
+				}
+				setOverlayStatus("Streaming side response...", true);
+				return;
+			}
+			case "turn_end": {
+				setOverlayStatus("Finalizing side response...", true);
+				return;
+			}
+			default:
+				return;
+		}
+	}
 
 	async function createSideSession(ctx: ExtensionCommandContext, contentLeafId: string | null): Promise<SideSessionRuntime | null> {
 		const model = ctx.model;
@@ -1571,77 +1746,7 @@ export default function (pi: ExtensionAPI) {
 		for (const message of buildThreadSeedMessages(ctx, thread)) {
 			sessionManager.appendMessage(message);
 		}
-		const unsubscribe = session.subscribe((event: AgentSessionEvent) => {
-			if (!sideBusy || !pendingQuestion) {
-				return;
-			}
-
-			switch (event.type) {
-				case "message_start":
-				case "message_update":
-				case "message_end": {
-					// message_update carries the cumulative message — no delta work.
-					// event.message is an AgentMessage, not necessarily assistant.
-					const assistant = asAssistantMessage(event.message);
-					if (assistant) {
-						pendingAssistant = assistant;
-						const streamed = joinTextParts(assistant.content);
-						if (streamed) {
-							pendingAnswer = streamed;
-							pendingError = null;
-						}
-					}
-					setOverlayStatus(event.type === "message_end" ? "Finalizing side response..." : "Streaming side response...", true);
-					return;
-				}
-				case "tool_execution_start": {
-					try {
-						const toolCallId = event.toolCallId ?? "";
-						if (!toolCallId) {
-							return;
-						}
-						const toolName = event.toolName ?? "unknown";
-						const args = event.args;
-						// Pair by toolCallId end-to-end; concurrent same-name tools stay distinct.
-						const existing = pendingToolCalls.find((t) => t.toolCallId === toolCallId);
-						if (existing) {
-							existing.args = args;
-							existing.status = "running";
-						} else {
-							pendingToolCalls.push({
-								toolCallId,
-								toolName,
-								args,
-								result: undefined,
-								isError: false,
-								status: "running",
-							});
-						}
-						setOverlayStatus(`Running tool: ${toolName}...`, true);
-					} catch {
-						// Ignore tool tracking failures
-					}
-					return;
-				}
-				case "tool_execution_end": {
-					const toolCallId = event.toolCallId ?? "";
-					const tc = pendingToolCalls.find((t) => t.toolCallId === toolCallId);
-					if (tc) {
-						tc.result = event.result;
-						tc.isError = event.isError === true;
-						tc.status = tc.isError ? "error" : "done";
-					}
-					setOverlayStatus("Streaming side response...", true);
-					return;
-				}
-				case "turn_end": {
-					setOverlayStatus("Finalizing side response...", true);
-					return;
-				}
-				default:
-					return;
-			}
-		});
+		const unsubscribe = session.subscribe(trackSideSessionEvent);
 
 		return {
 			session,
@@ -1753,7 +1858,10 @@ export default function (pi: ExtensionAPI) {
 
 					overlay.focused = true;
 					overlay.setDraft(overlayDraft);
+					// Re-seed Up/Down recall: addToHistory unshifts, so the oldest goes in first.
+					for (const prompt of btwHistory.slice().reverse()) overlay.addToHistory(prompt);
 					runtime.setDraft = (value) => overlay.setDraft(value);
+					runtime.addToHistory = (value) => overlay.addToHistory(value);
 					runtime.refresh = () => {
 						overlay.focused = runtime.handle?.isFocused() ?? false;
 						tui.requestRender();
@@ -1939,45 +2047,54 @@ export default function (pi: ExtensionAPI) {
 	}
 
 	async function runBtwPrompt(ctx: ExtensionCommandContext, question: string): Promise<void> {
-		const model = ctx.model;
-		if (!model) {
-			setOverlayStatus("No active model selected.");
-			notify(ctx, "No active model selected.", "error");
-			return;
-		}
-
-		const auth = await ctx.modelRegistry.getApiKeyAndHeaders(model);
-		if (auth.ok === false) {
-			const message = auth.error;
-			setOverlayStatus(message);
-			notify(ctx, message, "error");
-			return;
-		}
-
+		// Guard and claim are both synchronous: the auth round-trip below is the first
+		// await, so two submits that passed the overlay's guard before it resolves
+		// would otherwise run concurrently, and ensureSideSession would dispose the
+		// first run's side session from under it.
 		if (sideBusy) {
+			setOverlayStatus("BTW is still answering the last question.");
 			notify(ctx, "BTW is still processing the previous message.", "warning");
 			return;
 		}
-		// The view can be dismissed while the auth round-trip above is pending; a
-		// submit from a closed view must not start an invisible turn.
-		if (!overlayRuntime) {
-			return;
-		}
-		// Claim the busy slot before the first await: ensureSideSession disposes the
-		// previous side session, so a second submit inside that window would abort
-		// the in-flight prompt.
 		sideBusy = true;
-		const run: SideRun = { cancelled: false, done: Promise.resolve() };
-		// Start in a microtask so activeRun is set before any run code executes.
-		run.done = Promise.resolve().then(() => executeTurn(ctx, question, model, run));
-		activeRun = run;
-
+		let run: SideRun | null = null;
 		try {
-			await run.done;
-		} catch {
-			// executeTurn owns error reporting; the shell only manages busy state.
+			const model = ctx.model;
+			if (!model) {
+				setOverlayStatus("No active model selected.");
+				notify(ctx, "No active model selected.", "error");
+				return;
+			}
+
+			const auth = await ctx.modelRegistry.getApiKeyAndHeaders(model);
+			if (auth.ok === false) {
+				const message = auth.error;
+				setOverlayStatus(message);
+				notify(ctx, message, "error");
+				return;
+			}
+
+			// The view can be dismissed while the auth round-trip above is pending; a
+			// submit from a closed view must not start an invisible turn.
+			if (!overlayRuntime) {
+				return;
+			}
+
+			const started: SideRun = { cancelled: false, done: Promise.resolve() };
+			run = started;
+			// Start in a microtask so activeRun is set before any run code executes.
+			started.done = Promise.resolve().then(() => executeTurn(ctx, question, model, started));
+			activeRun = started;
+
+			try {
+				await started.done;
+			} catch {
+				// executeTurn owns error reporting; the shell only manages busy state.
+			}
 		} finally {
-			if (activeRun === run) {
+			// A cancel path clears sideBusy early and lets a new run claim the slot; then
+			// the slot belongs to that newer run and must not be reset from here.
+			if (!run || activeRun === run) {
 				activeRun = null;
 				sideBusy = false;
 				syncOverlay();
@@ -2077,7 +2194,20 @@ export default function (pi: ExtensionAPI) {
 			setOverlayStatus("Enter a question first.");
 			return;
 		}
+		// The editor clears itself on submit, so a busy turn would swallow the
+		// question, and the warning would land in notify() behind the overlay.
+		// Put the text back and say so in the overlay's own status row.
+		if (sideBusy) {
+			setOverlayDraft(rawValue);
+			setOverlayStatus("Still answering the last question; yours is back in the box.");
+			return;
+		}
 
+		if (btwHistory[0] !== question) {
+			btwHistory.unshift(question);
+			if (btwHistory.length > BTW_HISTORY_LIMIT) btwHistory.length = BTW_HISTORY_LIMIT;
+		}
+		overlayRuntime?.addToHistory?.(question);
 		setOverlayDraft("");
 		await runBtwPrompt(ctx, question);
 	}
