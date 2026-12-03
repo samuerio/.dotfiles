@@ -135,22 +135,30 @@ function progressLine(
     return parts.join(" · ");
 }
 
+type DurationUnit = "m" | "h" | "d" | "w";
+
+/**
+ * Milliseconds per unit. A new unit has to arrive here too: the record is keyed
+ * by the union, so dropping one is a compile error instead of a silent value.
+ */
+const DURATION_UNIT_MS: Record<DurationUnit, number> = {
+    m: 60 * 1000,
+    h: 60 * 60 * 1000,
+    d: 24 * 60 * 60 * 1000,
+    w: 7 * 24 * 60 * 60 * 1000,
+};
+
+function isDurationUnit(unit: string): unit is DurationUnit {
+    return Object.hasOwn(DURATION_UNIT_MS, unit);
+}
+
 /** `30d` / `12h` / `90m` / `2w` → milliseconds. */
 export function parseDuration(raw: string): number {
     const match = raw.trim().match(/^(\d+)\s*([mhdw])$/i);
-    if (!match)
+    const unit = match?.[2].toLowerCase() ?? "";
+    if (!match || !isDurationUnit(unit))
         throw new Error(`invalid duration "${raw}" (expected e.g. 30d, 12h, 90m)`);
-    const amount = Number(match[1]);
-    const unit = match[2].toLowerCase();
-    const unitMs =
-        unit === "m"
-            ? 60 * 1000
-            : unit === "h"
-              ? 60 * 60 * 1000
-              : unit === "d"
-                ? 24 * 60 * 60 * 1000
-                : 7 * 24 * 60 * 60 * 1000;
-    return amount * unitMs;
+    return Number(match[1]) * DURATION_UNIT_MS[unit];
 }
 
 interface RunArgs {
@@ -590,7 +598,6 @@ async function rebuildArchive(
 ): Promise<void> {
     const apply = raw.split(/\s+/).includes("--apply");
     const disk = archiveDiskUsage();
-    const dbExists = fs.existsSync(archiveDbPath());
 
     // The lock guards the quarantine rename and the whole ingest pass. Opening
     // happens after it, because a corrupt file used to throw before any
@@ -599,24 +606,20 @@ async function rebuildArchive(
     let db: ReturnType<typeof openArchiveDb> | undefined;
     let quarantined: string | undefined;
     try {
-        if (dbExists) {
-            try {
-                db = openArchiveDb();
-            } catch (error) {
-                if (!/not a database|malformed|corrupt/i.test(errorMessage(error)))
-                    throw error;
-                // Never delete: rename aside so the bytes stay inspectable and
-                // the decision is reversible.
-                const suffix = new Date().toISOString().replace(/[:.]/g, "-");
-                for (const ext of ["", "-wal", "-shm"]) {
-                    const from = archiveDbPath() + ext;
-                    if (!fs.existsSync(from)) continue;
-                    fs.renameSync(from, `${archiveDbPath()}.corrupt-${suffix}${ext}`);
-                }
-                quarantined = `${archiveDbPath()}.corrupt-${suffix}`;
-                db = openArchiveDb();
+        try {
+            db = openArchiveDb();
+        } catch (error) {
+            if (!/not a database|malformed|corrupt/i.test(errorMessage(error)))
+                throw error;
+            // Never delete: rename aside so the bytes stay inspectable and
+            // the decision is reversible.
+            const suffix = new Date().toISOString().replace(/[:.]/g, "-");
+            for (const ext of ["", "-wal", "-shm"]) {
+                const from = archiveDbPath() + ext;
+                if (!fs.existsSync(from)) continue;
+                fs.renameSync(from, `${archiveDbPath()}.corrupt-${suffix}${ext}`);
             }
-        } else {
+            quarantined = `${archiveDbPath()}.corrupt-${suffix}`;
             db = openArchiveDb();
         }
 

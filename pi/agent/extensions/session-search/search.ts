@@ -373,9 +373,9 @@ export function parseSearchArgs(args: string): {
     for (const token of args.trim().split(/\s+/).filter(Boolean)) {
         if (token.startsWith("--")) {
             const [flag, value] = token.slice(2).split("=", 2);
-            // A value-less `--since` used to fall through as undefined AND
-            // leak its argument into the query ("--since 7d" searched for
-            // "7d"): fail loudly instead, like parseRunArgs does.
+            // A value-less flag must fail loudly, like parseRunArgs does:
+            // otherwise the flag is silently dropped and its value leaks into
+            // the query ("--since 7d" searches for "7d").
             switch (flag) {
                 case "since":
                     if (!value)
@@ -443,7 +443,6 @@ function errorMessage(error: unknown): string {
     return error instanceof Error ? error.message : String(error);
 }
 
-/** Envelope list rendering: show the first few entries, count the rest. */
 // ============================================================================
 // searchSessions core
 // ============================================================================
@@ -499,6 +498,23 @@ export interface ColdSideReport {
     truncated?: string;
     /** Set when the archive exists but cannot be queried (/archive rebuild). */
     unavailable?: string;
+}
+
+/**
+ * Cold-side report for an archive that exists but cannot be queried. Every
+ * counter is 0 because nothing was read; `unavailable` is what the envelope
+ * turns into `coldUnavailable=1 (…)`, and it always carries a next step (a
+ * corrupt or outdated index is repairable with /archive rebuild).
+ */
+function unavailableCold(unavailable: string): ColdSideReport {
+    return {
+        listed: 0,
+        examined: 0,
+        verified: 0,
+        prefilter: "scan",
+        stale: 0,
+        unavailable,
+    };
 }
 
 export interface SearchSessionsResult {
@@ -964,16 +980,6 @@ export async function searchSessions(
         }
     }
 
-    // Session-level output: one representative hit per session, ordered by
-    // (current project first, tier asc, exact-first-message, newest, role
-    // weight), then truncated. Truncation happens after the full scan +
-    // ordering, so the budget is spent on the best sessions rather than on
-    // whichever was scanned first.
-    // Cold side: archived sessions answer from the archive index
-    // (store.ts). Its hits are already session-grouped and ranked with
-    // the same key, so the merge is one sort over both lists. No dedup is
-    // needed: archiving MOVES the file out of the hot root, so a session can
-    // never be on both sides.
     let cold: ColdSideReport | undefined;
     // The envelope needs to tell "no archive" from "archive skipped" from
     // "archive unusable": all three produce zero cold hits, and only the last
@@ -985,6 +991,10 @@ export async function searchSessions(
         rank: HitRank;
         isCurrentProject: boolean;
     }> = [];
+    // Cold side: archived sessions answer from the archive index (store.ts).
+    // Its hits are already session-grouped and ranked with the same key, so the
+    // merge is one sort over both lists. No dedup is needed: archiving MOVES the
+    // file out of the hot root, so a session can never be on both sides.
     if (options.cold !== false) {
         let handle: ArchiveHandle | undefined;
         try {
@@ -994,29 +1004,13 @@ export async function searchSessions(
             // coldUnavailable=1, not kill the whole search: the caveat channel
             // has to cover it or the caller sees an error instead of a result.
             coldState = "incompatible";
-            cold = {
-                listed: 0,
-                examined: 0,
-                verified: 0,
-                prefilter: "scan",
-                stale: 0,
-                // The answer line must carry a next step, as the README
-                // promises: a corrupt index is repairable now.
-                unavailable: `${errorMessage(error)}; run /archive rebuild`,
-            };
+            cold = unavailableCold(`${errorMessage(error)}; run /archive rebuild`);
         }
         if (handle) {
             try {
                 if (handle.incompatible) {
                     coldState = "incompatible";
-                    cold = {
-                        listed: 0,
-                        examined: 0,
-                        verified: 0,
-                        prefilter: "scan",
-                        stale: 0,
-                        unavailable: handle.incompatible,
-                    };
+                    cold = unavailableCold(handle.incompatible);
                 } else {
                     coldState = "queried";
                     const result = queryCold(handle.db, {
@@ -2074,28 +2068,38 @@ export function registerSearch(pi: ExtensionAPI): void {
                 root.addChild(previewView);
             };
 
-            // ── browse loader (initial state) ──
-            // Same generation-counter pattern as the scan runner: the
-            // settled list becomes the initial rows only if no newer
-            // load/scan superseded it.
-            const startBrowse = () => {
+            // ── loader lifecycle ──
+            // One generation counter guards every async settlement: a newer
+            // load/scan (or an abort) makes older settlements no-ops, and each
+            // pass owns its loader, disposing the previous one.
+            const beginLoad = (
+                label: string,
+            ): { gen: number; signal: AbortSignal } => {
                 stopLoader();
                 const gen = ++scanGen;
                 scanError = null;
-                const next = new CancellableLoader(
-                    tui,
-                    accent,
-                    dim,
-                    "loading sessions...",
-                );
+                const next = new CancellableLoader(tui, accent, dim, label);
                 loader = next;
                 next.onAbort = () => {
                     if (gen !== scanGen) return;
+                    // Invalidate the pending settlement: an aborted scan still
+                    // RESOLVES (with a partial result and truncated=aborted), and
+                    // without the bump it would overwrite the previous results
+                    // the hint just promised to keep.
                     scanGen++;
                     stopLoader();
-                    render();
+                    render(); // back to the previous results (or empty)
                 };
                 next.start();
+                render();
+                return { gen, signal: next.signal };
+            };
+
+            // ── browse loader (initial state) ──
+            // The settled list becomes the initial rows only if no newer
+            // load/scan superseded it.
+            const startBrowse = () => {
+                const { gen } = beginLoad("loading sessions...");
                 const sessionDir = ctx.sessionManager.getSessionDir();
                 // The explicit dir bypasses cwd filtering for non-default
                 // --session-dir setups.
@@ -2118,37 +2122,12 @@ export function registerSearch(pi: ExtensionAPI): void {
                         scanError = errorMessage(error);
                         render();
                     });
-                render();
             };
 
             // ── scan runner ──
-            // One generation counter guards against stale results: a newer
-            // scan (or an abort) makes older settlements no-ops. Each scan
-            // owns its loader and disposes the previous one.
             const startScan = (query: string) => {
-                stopLoader();
-                const gen = ++scanGen;
-                scanError = null;
-                const next = new CancellableLoader(
-                    tui,
-                    accent,
-                    dim,
-                    `searching "${query}"...`,
-                );
-                loader = next;
-                next.onAbort = () => {
-                    if (gen !== scanGen) return;
-                    // Invalidate the pending settlement: an aborted scan
-                    // still RESOLVES (with a partial result and
-                    // truncated=aborted), and without the bump it would
-                    // overwrite the previous results the hint just
-                    // promised to keep.
-                    scanGen++;
-                    stopLoader();
-                    render(); // back to the previous results (or empty)
-                };
-                next.start();
-                searchSessions({ ...options, query, signal: next.signal })
+                const { gen, signal } = beginLoad(`searching "${query}"...`);
+                searchSessions({ ...options, query, signal })
                     .then((result) => {
                         if (gen !== scanGen) return;
                         stopLoader();
@@ -2162,7 +2141,6 @@ export function registerSearch(pi: ExtensionAPI): void {
                         scanError = errorMessage(error);
                         render();
                     });
-                render();
             };
 
             // Enter commit, three states: empty box in browse state

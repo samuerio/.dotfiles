@@ -205,7 +205,10 @@ export function archiveIncompatibility(db: DatabaseSync): string | undefined {
     ];
     for (const [key, current] of checks) {
         const stored = Number(metaValue(db, key));
-        if (!Number.isFinite(stored)) return `archive.db has no ${key}`;
+        // A missing key is the old-index case (a version key added after the
+        // index was built), so it needs the same next step as a mismatch.
+        if (!Number.isFinite(stored))
+            return `archive.db has no ${key}; run /archive rebuild`;
         if (stored !== current)
             // Flattened on purpose: this string ends up inside the answer line's
             // `coldUnavailable=1 (…)` note, and nested parens there are noise.
@@ -918,10 +921,8 @@ export function archiveStats(db: DatabaseSync): ArchiveStats {
 
 /**
  * Move an archived session back into the hot session root and drop its index
- * rows. Order is deliberate: rows first, then the rename. If the rename fails
- * the file is still safe in the archive and a re-run of `/archive run`
- * re-ingests it; the reverse order would leave cold rows pointing at a file
- * that is no longer archived.
+ * rows. The rename comes first and the delete second, so a failed rename leaves
+ * the row intact and the session still findable through the cold side.
  */
 export function restoreArchivedSession(
     db: DatabaseSync,

@@ -14,13 +14,12 @@
  *
  * What stays in the shared layer, and why:
  *
- *   ../lib/session-common.ts   session JSONL parse pipeline + session-ref
- *                              resolution (read-session, copy-session,
- *                              session-preview and transcript-* use it too)
+ *   ../lib/session-common.ts   session JSONL parse pipeline, session-ref
+ *                              resolution and `textOf` (passed into `core.ts`
+ *                              as an extractor); read-session, copy-session,
+ *                              session-preview and transcript-* use it too
  *   ../lib/session-preview.ts  ctrl+o transcript overlay (worktree-task,
  *                              session-picker and schedule use it too)
- *   ../lib/session-common.ts   session JSONL parsing, id resolution, `textOf`
- *                              (passed into `core.ts` as an extractor)
  *
  * lib must never import from this directory, and nothing needs to travel
  * backwards either: archiving MOVES files out of the sessions root, so the

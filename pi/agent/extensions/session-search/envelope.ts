@@ -8,13 +8,10 @@
  * session-grouped, drilled by `session=`/`id=`, capped by `maxResults` in
  * sessions, and `more=N` is nested inside a session row.
  *
- * The old shape mixed two address spaces on one line (hot-side file/work counts
- * next to cold-side entry counts), so `hits=4 scanned=2 listed=3` could not be
- * reconciled without knowing that cold hits are merged in and that
- * `coldMatched` counted entry rows. Coverage counters live in the tool result's
- * `details` and in the TUI panel prose instead; `scanned < listed` was the worst
- * offender because it *looked* like partial coverage while being full coverage
- * with the raw-text prefilter doing its job.
+ * Coverage counters (files listed vs scanned, cold entry counts) therefore live
+ * in the tool result's `details` and in the TUI panel prose, never here: they
+ * measure the work, and `scanned < listed` in particular reads like partial
+ * coverage while being full coverage with the raw-text prefilter doing its job.
  *
  * Naming: keys are camelCase and mirror the identifiers/params they report;
  * values are copied verbatim from the parameter or enum they name
