@@ -19,21 +19,21 @@ const MODES: HandoffMode[] = [
 		label: "--fork",
 		description: "Fork subagent, inherits this whole conversation",
 		directive:
-			"hand the work above to one fork subagent and do it now, no wait; end your turn right after the spawn",
+			"hand the work above to fork subagent and do it now, no wait; end your turn right after handing off",
 	},
 	{
 		value: "--fresh",
 		label: "--fresh",
 		description: "Fresh subagent, independent root with no inherited context",
 		directive:
-			"hand the work above to one fresh subagent and do it now, no wait; end your turn right after the spawn",
+			"hand the work above to fresh subagent and do it now, no wait; end your turn right after handing off",
 	},
 	{
 		value: "--worktree",
 		label: "--worktree",
 		description: "Worktree task, isolated git worktree, fire and forget",
 		directive:
-			"hand the work above to one worktree task to do it now; end your turn right after the dispatch returns",
+			"hand the work above to worktree task to do it now; end your turn right after handing off",
 	},
 ];
 
@@ -72,7 +72,7 @@ export function parseHandoffArgs(
 
 export default function (pi: ExtensionAPI) {
 	pi.registerCommand("handoff-subagent", {
-		description: `Handoff to a subagent, fire-and-forget: [${MODE_FLAGS}] [task]; empty task = the work above; --fork default; ends my turn after the spawn`,
+		description: `Handoff to a subagent, fire-and-forget: [${MODE_FLAGS}] [task]; empty task = the work above; --fork default; ends my turn after handing off`,
 		getArgumentCompletions: (prefix: string): AutocompleteItem[] | null => {
 			const toCompletion = (mode: HandoffMode) => ({
 				value: mode.value,
