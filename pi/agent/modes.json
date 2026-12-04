@@ -44,7 +44,7 @@
       "roles": {
         "main": {
           "provider": "opencode-go",
-          "modelId": "glm-5.3",
+          "modelId": "deepseek-v4.1-flash",
           "thinkingLevel": "high"
         },
         "oracle": {
