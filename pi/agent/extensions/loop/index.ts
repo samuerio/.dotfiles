@@ -12,7 +12,7 @@
  *   template). An `input` event short-circuit handles only the empty
  *   `/loop` case to save a model round-trip.
  * - Three tools: loop_create / loop_list / loop_delete (claude's
- *   CronCreate/CronList/CronList). Standard 5-field cron, full grammar.
+ *   CronCreate / CronList / CronDelete). Standard 5-field cron, full grammar.
  * - Scheduling truth is the cron grid: 1s tick, per-minute cron
  *   evaluation, deterministic jitter (recurring +10% capped 15m;
  *   one-shot -90s on :00/:30), 7-day auto-expiry for recurring tasks.
@@ -359,13 +359,18 @@ async function surfaceMissedTasks(): Promise<void> {
     for (const task of missed) {
         missedAsked.add(task.id);
         // Block normal firing while the ask-first prompt is pending.
-        nextFireAt.set(task.id, { cron: task.cron, anchor: task.createdAt, next: Infinity });
+        nextFireAt.set(task.id, {
+            cron: task.cron,
+            anchor: task.createdAt,
+            next: Infinity,
+        });
     }
-    const missedIds = missed.map((task) => task.id);
-    const removed = await removeTasksByIds(missedIds).catch((error) => {
+    let removed = false;
+    try {
+        removed = await removeTasksByIds(missed.map((task) => task.id));
+    } catch (error) {
         console.error("[loop] failed to remove missed tasks:", messageOf(error));
-        return false;
-    });
+    }
     if (!removed) {
         safeNotify(
             cachedCtx,
@@ -417,10 +422,13 @@ async function runTick(): Promise<void> {
     }
 }
 
+/** Cache anchor: last fire for recurring tasks, creation time otherwise. */
+function anchorOf(task: StoredTask): number {
+    return task.recurring ? (task.lastFiredAt ?? task.createdAt) : task.createdAt;
+}
+
 function computeEntry(task: StoredTask): NextFireAtEntry {
-    const anchor = task.recurring
-        ? (task.lastFiredAt ?? task.createdAt)
-        : task.createdAt;
+    const anchor = anchorOf(task);
     const raw = task.recurring
         ? jitteredNextCronRunMs(task.cron, anchor, task.id)
         : oneShotJitteredNextCronRunMs(task.cron, anchor, task.id);
@@ -445,7 +453,7 @@ async function tickBody(): Promise<void> {
     }
 
     const seen = new Set<string>();
-    const firedRecurring: string[] = [];
+    const firedRecurring = new Set<string>();
 
     const processTask = (task: StoredTask, isSession: boolean): void => {
         seen.add(task.id);
@@ -453,9 +461,7 @@ async function tickBody(): Promise<void> {
         if (activeTaskIds.has(task.id)) return;
         if (!parseCronExpression(task.cron)) return; // invalid cron: skip silently
 
-        const anchor = task.recurring
-            ? (task.lastFiredAt ?? task.createdAt)
-            : task.createdAt;
+        const anchor = anchorOf(task);
         let entry = nextFireAt.get(task.id);
         // Recompute only when the disk anchor moved FORWARD: a recurring
         // fire whose lastFiredAt write-back failed must keep the in-memory
@@ -485,7 +491,7 @@ async function tickBody(): Promise<void> {
                 const stored = sessionTasks.get(task.id);
                 if (stored) stored.lastFiredAt = now;
             } else if (fired) {
-                firedRecurring.push(task.id);
+                firedRecurring.add(task.id);
             }
             // A recurring fire whose injection failed keeps the reschedule
             // (retrying each tick would hot-loop); it fires again at its
@@ -502,17 +508,44 @@ async function tickBody(): Promise<void> {
             nextFireAt.delete(task.id);
             return;
         }
-        // Durable task: inject FIRST, then delete. If the delete fails the
-        // task survives on disk for the next tick (inFlight holds until the
-        // write settles); a crash between inject and delete can re-run it
-        // once — accepted (claude parity).
+        // Durable task: inject FIRST, then delete. A delivered one-shot (or
+        // an aged recurring task, which shares this branch) must not re-fire
+        // just because its removal failed, so pin the in-memory entry to
+        // next = Infinity: the same mechanism surfaceMissedTasks uses to keep
+        // a leftover from executing. A restart re-reads the file, sees the
+        // leftover as missed and asks before deleting it, and a crash between
+        // inject and delete can still re-run the task once, which is accepted
+        // (claude parity).
         inFlight.add(task.id);
         nextFireAt.delete(task.id);
+        const blockRefire = (): void => {
+            // anchor = now keeps the recompute guard (anchor > entry.anchor)
+            // quiet: a one-shot's disk anchor is createdAt, which is never
+            // greater than now. Editing the leftover's cron is the one way
+            // back into the firing state without a restart, and that is
+            // acceptable.
+            nextFireAt.set(task.id, {
+                cron: task.cron,
+                anchor: now,
+                next: Infinity,
+            });
+            safeNotify(
+                ctx,
+                `[loop] task ${task.id} fired but could not be removed from .pi/loop-tasks.json; it will not fire again this session`,
+                "warning",
+            );
+        };
         void removeTasksByIds([task.id])
+            .then((removed) => {
+                // false means all three write verifications failed, so the
+                // task is still on disk.
+                if (!removed) blockRefire();
+            })
             .catch((error) => {
                 console.error(
                     `[loop] failed to remove fired task ${task.id}: ${messageOf(error)}`,
                 );
+                blockRefire();
             })
             .finally(() => inFlight.delete(task.id));
     };
@@ -539,11 +572,11 @@ async function tickBody(): Promise<void> {
         for (const task of fileTasks) processTask({ ...task }, false);
 
         // Batched lastFiredAt write-back for recurring fires this tick.
-        if (firedRecurring.length > 0) {
+        if (firedRecurring.size > 0) {
             for (const id of firedRecurring) inFlight.add(id);
             void mutateTaskFile((tasks) => {
                 for (const task of tasks) {
-                    if (firedRecurring.includes(task.id)) task.lastFiredAt = now;
+                    if (firedRecurring.has(task.id)) task.lastFiredAt = now;
                 }
             })
                 .catch((error) => {
@@ -565,7 +598,7 @@ async function tickBody(): Promise<void> {
     }
 }
 
-/** Stop the probe loop; called when ownership is gained. */
+/** Stop the lock-probe interval (ownership gained or session shutting down). */
 function stopProbe(): void {
     if (probeTimer) {
         clearInterval(probeTimer);
@@ -573,22 +606,23 @@ function stopProbe(): void {
     }
 }
 
+async function probeOnce(): Promise<void> {
+    if (shuttingDown || isOwner) {
+        stopProbe();
+        return;
+    }
+    if (!(await tryAcquireOwnerLock())) return;
+    stopProbe();
+    nextFireAt.clear(); // re-anchor from lastFiredAt ?? createdAt
+    await surfaceMissedTasks().catch((error) => {
+        console.error("[loop] missed-task surface failed:", error);
+    });
+}
+
 function startProbe(): void {
     if (probeTimer) return;
     probeTimer = setInterval(() => {
-        void (async () => {
-            if (shuttingDown || isOwner) {
-                stopProbe();
-                return;
-            }
-            if (await tryAcquireOwnerLock()) {
-                stopProbe();
-                nextFireAt.clear(); // re-anchor from lastFiredAt ?? createdAt
-                await surfaceMissedTasks().catch((error) => {
-                    console.error("[loop] missed-task surface failed:", error);
-                });
-            }
-        })().catch((error) => console.error("[loop] probe error:", error));
+        void probeOnce().catch((error) => console.error("[loop] probe error:", error));
     }, LOCK_PROBE_MS);
     probeTimer.unref();
 }
@@ -597,6 +631,13 @@ function startProbe(): void {
 
 const CRON_INVALID = (cron: string, error: string) =>
     `Invalid cron expression '${cron}': ${error}. Expected 5 fields: M H DoM Mon DoW.`;
+
+const TASK_FILE_CONTENDED =
+    "loop task file is contended (write verification failed 3 times); retry";
+
+function taskFileError(error: unknown): Error {
+    return new Error(`loop task file error: ${messageOf(error)}`);
+}
 
 async function totalJobCount(): Promise<number> {
     let fileCount = 0;
@@ -746,21 +787,18 @@ export default function (pi: ExtensionAPI) {
                         tasks.push({ ...task });
                     });
                 } catch (error) {
-                    throw new Error(`loop task file error: ${messageOf(error)}`);
+                    throw taskFileError(error);
                 }
                 if (!written) {
-                    throw new Error(
-                        "loop task file is contended (write verification failed 3 times); retry",
-                    );
+                    throw new Error(TASK_FILE_CONTENDED);
                 }
             } else {
                 sessionTasks.set(task.id, { ...task });
             }
 
-            const firstFireAt =
-                (recurring
-                    ? jitteredNextCronRunMs(task.cron, Date.now(), task.id)
-                    : oneShotJitteredNextCronRunMs(task.cron, Date.now(), task.id)) ?? null;
+            const firstFireAt = recurring
+                ? jitteredNextCronRunMs(task.cron, Date.now(), task.id)
+                : oneShotJitteredNextCronRunMs(task.cron, Date.now(), task.id);
             return {
                 content: [{ type: "text", text: createResultText(task, durable) }],
                 details: {
@@ -789,7 +827,7 @@ export default function (pi: ExtensionAPI) {
             try {
                 fileTasks = (await readTaskFile()).valid;
             } catch (error) {
-                throw new Error(`loop task file error: ${messageOf(error)}`);
+                throw taskFileError(error);
             }
             // Details ride in the session/HTML export forever; cap the
             // prompt at the same preview the model-facing line uses.
@@ -847,40 +885,41 @@ export default function (pi: ExtensionAPI) {
                 try {
                     onDisk = (await readTaskFile()).valid.some((task) => task.id === id);
                 } catch (error) {
-                    throw new Error(`loop task file error: ${messageOf(error)}`);
+                    throw taskFileError(error);
                 }
                 if (!onDisk) throw new Error(`No scheduled job with id '${id}'.`);
             }
 
-            sessionTasks.delete(id);
             // Only durable-origin deletes touch the task file: a
             // session-only job must neither lock the file queue nor
             // (re)create a missing task file, and a failure there must not
             // mask the successful in-memory removal. The id was already
             // found either in memory (→ session) or in the file (→ durable).
-            if (scope === "session") {
+            const forget = (): void => {
+                sessionTasks.delete(id);
                 nextFireAt.delete(id);
                 missedAsked.delete(id);
                 activeTaskIds.delete(id);
-                return {
-                    content: [{ type: "text", text: `Cancelled job ${id}.` }],
-                    details: { id, scope } satisfies LoopDeleteDetails,
-                };
-            }
-            if (!inFlight.has(id)) {
-                const removed = await removeTasksByIds([id]).catch((error) => {
-                    throw new Error(`loop task file error: ${messageOf(error)}`);
-                });
-                if (!removed) {
-                    throw new Error(
-                        "loop task file is contended (write verification failed 3 times); retry",
-                    );
+            };
+
+            if (scope === "session") {
+                forget();
+            } else {
+                // Always attempt the removal: it queues behind any in-flight
+                // write on this file (withFileMutationQueue is per path) and
+                // re-reads inside that callback, so there is no race to guard
+                // here. An inFlight skip used to leave the job on disk while
+                // still answering "Cancelled".
+                let removed: boolean;
+                try {
+                    removed = await removeTasksByIds([id]);
+                } catch (error) {
+                    throw taskFileError(error);
                 }
+                if (!removed) throw new Error(TASK_FILE_CONTENDED);
+                forget();
             }
 
-            nextFireAt.delete(id);
-            missedAsked.delete(id);
-            activeTaskIds.delete(id);
             return {
                 content: [{ type: "text", text: `Cancelled job ${id}.` }],
                 details: { id, scope } satisfies LoopDeleteDetails,
@@ -918,6 +957,12 @@ export default function (pi: ExtensionAPI) {
             tickTimer = undefined;
         }
         stopProbe();
+        // Session-only tasks are documented as dying with the session (see the
+        // storage-split note in the header and the create-result text), and
+        // this module outlives a session switch: /new, /resume and /fork reuse
+        // the evaluated module, so the teardown has to happen here. Durable
+        // tasks live on disk and are unaffected.
+        sessionTasks.clear();
         if (isOwner) {
             isOwner = false;
             releaseOwnerLock(); // snapshots sessionId synchronously

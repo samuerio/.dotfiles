@@ -6,9 +6,6 @@
  * store.ts): the lease decides who FIRES, never who writes. Cross-module
  * state (cachedCtx, isOwner) stays in index.ts and is injected here as
  * plain parameters/callbacks, keeping this module directly testable.
- *
- * Moved out of index.ts; only the env singleton, currentSessionId()
- * and safeNotify(cachedCtx, ...) lookups became parameters.
  */
 import { readFile, mkdir, stat, unlink, utimes, writeFile } from "node:fs/promises";
 import * as path from "node:path";
@@ -120,15 +117,24 @@ export async function tryAcquireOwnerLockAt(
         );
     };
 
-    try {
-        if (await writeExclusive()) {
-            adopt();
-            return true;
+    /** Create the lock file and adopt ownership. "error" means the failure
+     * was already reported and the caller must not keep probing. */
+    const createLock = async (): Promise<"acquired" | "contended" | "error"> => {
+        try {
+            if (await writeExclusive()) {
+                adopt();
+                return "acquired";
+            }
+            return "contended";
+        } catch (error) {
+            reportLockError(error);
+            return "error";
         }
-    } catch (error) {
-        reportLockError(error);
-        return false;
-    }
+    };
+
+    const initial = await createLock();
+    if (initial === "acquired") return true;
+    if (initial === "error") return false;
 
     const existing = await readOwnerLock(repoRoot);
     if (existing && (existing.sessionId === sessionId || existing.pid === process.pid)) {
@@ -160,15 +166,8 @@ export async function tryAcquireOwnerLockAt(
     }
 
     await unlink(lockFilePath(repoRoot)).catch(() => {});
-    try {
-        if (await writeExclusive()) {
-            adopt();
-            return true;
-        }
-    } catch (error) {
-        reportLockError(error);
-    }
-    return false; // another session won the recovery race
+    // The recovery attempt can still lose to another session (or fail).
+    return (await createLock()) === "acquired";
 }
 
 export function releaseOwnerLockAt(repoRoot: string, sessionId: string): void {
@@ -176,18 +175,14 @@ export function releaseOwnerLockAt(repoRoot: string, sessionId: string): void {
     // Callers snapshot sessionId synchronously BEFORE this call
     // (session_shutdown clears their cached context around it).
     void (async () => {
-        try {
-            const existing = await readOwnerLock(repoRoot);
-            // A stolen lock must not be deleted by us.
-            if (
-                !existing ||
-                (existing.sessionId !== sessionId && existing.pid !== process.pid)
-            ) {
-                return;
-            }
-            await unlink(lockFilePath(repoRoot));
-        } catch {
-            // already gone
+        const existing = await readOwnerLock(repoRoot);
+        // A stolen lock must not be deleted by us.
+        if (
+            !existing ||
+            (existing.sessionId !== sessionId && existing.pid !== process.pid)
+        ) {
+            return;
         }
+        await unlink(lockFilePath(repoRoot)).catch(() => {});
     })();
 }

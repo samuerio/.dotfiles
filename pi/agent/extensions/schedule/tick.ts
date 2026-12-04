@@ -55,6 +55,13 @@ const TICK_LOG_MAX_BYTES = 1024 * 1024;
 export const CRON_BLOCK_BEGIN = "# >>> pi-schedule >>>";
 export const CRON_BLOCK_END = "# <<< pi-schedule <<<";
 
+/**
+ * Directories a cron line can rely on. `pi`'s own directory is prefixed at
+ * render time; the crontab block and the smoke test must agree on the rest,
+ * or the smoke test says nothing about what cron will actually run with.
+ */
+const CRON_PATH_TAIL = ":/usr/local/bin:/usr/bin:/bin";
+
 export interface TickResult {
     dispatched: string[];
     skipped: string[];
@@ -144,8 +151,11 @@ function taskTimestamp(task: Task): number {
  *   slots owed but all out of window → missed, watermark advanced to `now`
  *   at least one slot in the window  → watermark advanced to `now` → claim → dispatch
  *
- * The watermark is written *before* the claim so a crash after accounting can
- * lose a slot but never dispatch one twice (at-most-once).
+ * The watermark is written *before* the claim, and the two guard different
+ * things: the watermark stops a slot from being *accounted* twice, while the
+ * claim (keyed on the slot instant, not on the pass clock) stops it from being
+ * *dispatched* twice. A crash between the two loses a slot rather than
+ * repeating one (at-most-once).
  */
 export function runTick(options: TickOptions = {}): TickResult {
     const now = options.now ?? new Date();
@@ -224,11 +234,15 @@ export function runTick(options: TickOptions = {}): TickResult {
             return;
         }
 
-        const stamp = stampOf(now);
+        // The claim key must identify the slot, not the wall clock of this
+        // pass: two ticks that see the same slot have to land on the same run
+        // directory so the `mkdir` claim admits exactly one of them. Keying on
+        // `now` only deduped ticks that happened to run within the same second.
+        const stamp = stampOf(verdict.at);
         try {
             claimRun(id, stamp, { cwd: task.cwd, startedAt: now });
         } catch (error) {
-            // EEXIST is benign: another tick in the same second took the slot.
+            // EEXIST is benign: another tick reached the same slot and took it.
             // Anything else (the claim's metadata write) must not vanish: the
             // slot is already accounted for, so it will never be retried.
             if ((error as { code?: string }).code !== "EEXIST") {
@@ -380,7 +394,7 @@ export function renderCronBlock(options: {
     scheduleBin: string;
     logPath: string;
 }): string {
-    const path = `${options.piDir}:/usr/local/bin:/usr/bin:/bin`;
+    const path = `${options.piDir}${CRON_PATH_TAIL}`;
     return [
         CRON_BLOCK_BEGIN,
         `PATH=${path}`,
@@ -457,7 +471,7 @@ export function installCron(options: InstallCronOptions = {}): InstallCronResult
     // beyond what we hand it, and that is precisely what breaks cron jobs.
     const smoke = runner("env", [
         "-i",
-        `PATH=${piDir}:/usr/local/bin:/usr/bin:/bin`,
+        `PATH=${piDir}${CRON_PATH_TAIL}`,
         `HOME=${homedir()}`,
         nodeBin,
         scheduleBin,

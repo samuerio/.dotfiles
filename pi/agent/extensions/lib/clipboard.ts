@@ -14,16 +14,26 @@ export interface ClipboardHost {
  * Copy text to the system clipboard. Tries `xclip -selection clipboard`
  * then `pbcopy`; returns false when neither tool is available or both fail.
  *
- * The text is fed via bash's `<<<` herestring (JSON.stringify-quoted) so any
- * content (newlines, quotes, control chars) passes through verbatim; keep
- * that mechanism when refactoring.
+ * The text travels as a separate argv element (`$1`) that a constant bash
+ * script pipes into the reader, so no quoting layer stands between the string
+ * and the clipboard: every byte except NUL survives untouched. Keep that
+ * mechanism; embedding the text in the script string re-exposes it to shell
+ * parsing.
  */
 export async function copyToClipboard(pi: ClipboardHost, text: string): Promise<boolean> {
-	for (const cmd of ["xclip -selection clipboard", "pbcopy"]) {
-		const bin = cmd.split(" ")[0];
+	// [binary probed with `which`, command that reads the text on stdin]
+	for (const [bin, command] of [
+		["xclip", "xclip -selection clipboard"],
+		["pbcopy", "pbcopy"],
+	] as const) {
 		const check = await pi.exec("which", [bin]);
 		if (check.code !== 0) continue;
-		const result = await pi.exec("bash", ["-c", `${cmd} <<< ${JSON.stringify(text)}`]);
+		// pi.exec spawns with stdin ignored and no shell, so this bash exists
+		// only to connect an argv word to the reader's stdin. The text must
+		// stay in argv: splicing it into the script let bash expand $(...) and
+		// backticks found in the copied content, and JSON quoting turned real
+		// newlines into a literal \n.
+		const result = await pi.exec("bash", ["-c", `printf %s "$1" | ${command}`, "bash", text]);
 		if (result.code === 0) return true;
 	}
 	return false;

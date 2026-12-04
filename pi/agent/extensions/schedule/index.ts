@@ -58,14 +58,6 @@ const WIDGET_INTERVAL_MS = 1_000;
 // Formatting helpers
 // ---------------------------------------------------------------------------
 
-function humanCron(expr: string): string {
-    try {
-        return cronToHuman(expr);
-    } catch {
-        return expr;
-    }
-}
-
 function widgetLines(): string[] {
     const lines: string[] = [];
     for (const entry of listTasks()) {
@@ -110,40 +102,34 @@ export default function scheduleExtension(pi: ExtensionAPI): void {
         timer = undefined;
     };
 
+    // The widget is a live projection of disk state. Scheduled runs are
+    // dispatched by cron-driven detached children that emit nothing into this
+    // process, so while the TUI sits idle no event ever fires: the idle to
+    // active transition has to come from polling. A tick is a few dozen small
+    // local reads (listTasks plus latestRun), and the signature guard keeps
+    // idle ticks from touching the UI.
     const publish = (): void => {
         const ctx = liveCtx;
         if (!ctx || !ctx.hasUI) return;
 
         const lines = widgetLines();
-        if (lines.length === 0) {
-            stopTimer();
-            if (published !== "") {
-                published = "";
-                ctx.ui.setWidget(WIDGET_KEY, undefined);
-            }
-            return;
-        }
-
         const signature = lines.join("\n");
-        if (signature !== published) {
-            published = signature;
-            ctx.ui.setWidget(WIDGET_KEY, buildWidget(lines), {
-                placement: "aboveEditor",
-            });
-        }
-        if (timer === undefined) {
-            timer = setInterval(publish, WIDGET_INTERVAL_MS);
-            timer.unref();
-        }
+        if (signature === published) return;
+        published = signature;
+        ctx.ui.setWidget(
+            WIDGET_KEY,
+            lines.length === 0 ? undefined : buildWidget(lines),
+            { placement: "aboveEditor" },
+        );
     };
 
     pi.on("session_start", (_event, ctx) => {
         liveCtx = ctx;
+        stopTimer(); // session_start pairs with session_shutdown; be safe anyway
         publish();
-    });
-
-    pi.on("turn_end", () => {
-        publish();
+        if (!ctx.hasUI) return;
+        timer = setInterval(publish, WIDGET_INTERVAL_MS);
+        timer.unref();
     });
 
     pi.on("session_shutdown", (_event, ctx) => {
@@ -248,15 +234,15 @@ function buildTaskMenu(all: boolean): TaskMenu | undefined {
 
     // `/schedule` is a view of the current project by default: the tasks defined
     // for exactly this directory. `matchesScope` canonicalizes both sides, so a
-    // task added through a symlinked path still matches the physical one. The
-    // row carries the task's cwd, so the scope test needs neither a second pass
-    // over the task files nor a shortId→cwd map that could drift from the ids.
-    const cwd = process.cwd();
-    const scopeCwd = elidePath(cwd, 40);
-
+    // task added through a symlinked path still matches the physical one.
     let visible = rows;
     let title = "Scheduled tasks";
     if (!all) {
+        // The row carries the task's cwd, so the scope test needs neither a
+        // second pass over the task files nor a shortId→cwd map that could
+        // drift from the ids.
+        const cwd = process.cwd();
+        const scopeCwd = elidePath(cwd, 40);
         const scoped = rows.filter((row) => {
             // A corrupt file has no cwd to match; hiding it would hide the one
             // row whose fix (re-add or delete) has no other reminder.
@@ -433,7 +419,7 @@ function describeRun(task: Task, run: ActiveRun): string {
     const effective = run.effective === "unreadable" ? run.effective : effectiveState(metadata);
     const lines = [
         `${task.name} (${task.id})`,
-        `cron: ${task.cron} · ${humanCron(task.cron)}${task.once ? " · once" : ""}`,
+        `cron: ${task.cron} · ${cronToHuman(task.cron)}${task.once ? " · once" : ""}`,
         `cwd: ${metadata.cwd}`,
         `run: ${run.ts} · ${effective} · trigger ${metadata.trigger}`,
         `started: ${metadata.startedAt}`,

@@ -94,12 +94,11 @@ function asArgs(args: RenderArgs | undefined | null): RenderArgs {
 }
 
 function resultTextOf(result: RenderResult): string {
-    return Array.isArray(result?.content)
-        ? result.content
-              .filter((block) => block.type === "text" && typeof block.text === "string")
-              .map((block) => block.text as string)
-              .join("\n")
-        : "";
+    if (!Array.isArray(result?.content)) return "";
+    return result.content
+        .filter((block) => block.type === "text" && typeof block.text === "string")
+        .map((block) => block.text as string)
+        .join("\n");
 }
 
 /** Reuse the previously returned component (built-in renderer pattern). */
@@ -166,8 +165,8 @@ function errorBody(text: string, expanded: boolean, theme: Theme): string {
 }
 
 /**
- * Rows without usable details (results recorded before this change,
- * aborted calls, anything hook-rewritten): show the content text as-is.
+ * Rows without usable details (older session data, aborted calls, anything
+ * hook-rewritten): show the content text as-is.
  */
 function legacyBody(text: string, expanded: boolean, theme: Theme): string {
     const clean = cleanToken(text).trim();

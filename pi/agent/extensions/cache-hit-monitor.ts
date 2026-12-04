@@ -19,6 +19,7 @@ import {
 	wrapTextWithAnsi,
 } from "@earendil-works/pi-tui";
 
+// 8 samples keeps the text trend line within ~80 columns; larger counts wrap.
 const TREND_SAMPLE_COUNT = 8;
 const MAX_LABEL_LENGTH = 60;
 
@@ -108,6 +109,11 @@ export interface CacheMonitorViewOptions {
 
 type CostModelResolver = (provider: string, model: string) => Model<Api> | undefined;
 
+/** Whether a sample proves the provider reports cache activity at all. */
+function hasCacheActivity(sample: CacheSample): boolean {
+	return sample.cacheRead > 0 || sample.cacheWrite > 0;
+}
+
 export function collectCacheSamples(
 	entries: readonly SessionEntry[],
 	resolveCostModel: CostModelResolver = () => undefined,
@@ -133,9 +139,7 @@ export function collectCacheSamples(
 			cacheReportingProviders.has(entry.message.provider),
 		);
 		if (sample) {
-			if (sample.cacheRead > 0 || sample.cacheWrite > 0) {
-				cacheReportingProviders.add(sample.provider);
-			}
+			if (hasCacheActivity(sample)) cacheReportingProviders.add(sample.provider);
 			samples.push(sample);
 		}
 	}
@@ -152,18 +156,17 @@ export function createCacheSample(
 		costModel,
 		cacheAccountingKnown,
 	});
-	if (
-		!calculation ||
-		calculation.record.hitRatePercent === null ||
-		calculation.record.uncachedRatePercent === null
-	) {
-		return null;
-	}
+	if (!calculation) return null;
+
+	// Unknown rates mean this provider's cache accounting is not usable yet.
+	const { record } = calculation;
+	if (record.hitRatePercent === null || record.uncachedRatePercent === null) return null;
 
 	return {
-		...calculation.record,
-		hitRatePercent: calculation.record.hitRatePercent,
-		uncachedRatePercent: calculation.record.uncachedRatePercent,
+		...record,
+		// Re-stated after the spread so the narrowed non-null rates survive into CacheSample.
+		hitRatePercent: record.hitRatePercent,
+		uncachedRatePercent: record.uncachedRatePercent,
 		epoch,
 		timestamp: finiteNumber(message.timestamp),
 		provider: message.provider,
@@ -301,10 +304,11 @@ export function aggregateCacheSamples(
 		const comparison = compareCacheSamples(previous, sample, previousIndex + 1);
 		if (!comparison) continue;
 		rebilledTokens += comparison.rebilledTokens;
-		if (comparison.rebilledTokens <= 0) continue;
-		hasRebilledTokens = true;
-		if (comparison.estimatedMissPremium === null) missPremiumComplete = false;
-		else estimatedMissPremium += comparison.estimatedMissPremium;
+		if (comparison.rebilledTokens > 0) {
+			hasRebilledTokens = true;
+			if (comparison.estimatedMissPremium === null) missPremiumComplete = false;
+			else estimatedMissPremium += comparison.estimatedMissPremium;
+		}
 	}
 
 	const requestCount = samples.length + additionalRecords.length;
@@ -471,7 +475,6 @@ function formatSessionLines(session: CacheAggregate): MonitorLine[] {
 	return lines;
 }
 
-// 8 samples keeps the text trend line within ~80 columns; larger counts wrap.
 const SPARKLINE_BLOCKS = "▁▂▃▄▅▆▇█";
 const COMPOSITION_BAR_MAX_CELLS = 48;
 
@@ -661,18 +664,34 @@ function calculateCacheUsage(
 			hitRatePercent: cacheAccountingKnown ? (cacheRead / promptTokens) * 100 : null,
 			uncachedRatePercent: cacheAccountingKnown ? (input / promptTokens) * 100 : null,
 			promptCost: sumKnownCosts([inputCost, cacheReadCost, cacheWriteCost]),
-			estimatedSavings: cacheAccountingKnown
-				? cacheRead === 0
-					? 0
-					: inputUnitCost !== null && cacheReadUnitCost !== null
-						? cacheRead * Math.max(0, inputUnitCost - cacheReadUnitCost)
-						: null
-				: null,
+			estimatedSavings: estimatedCacheSavings(
+				cacheAccountingKnown,
+				cacheRead,
+				inputUnitCost,
+				cacheReadUnitCost,
+			),
 		},
 		inputUnitCost,
 		cacheReadUnitCost,
 		paidPromptUnitCost,
 	};
+}
+
+/**
+ * Estimated money saved by cache reads: the cache-read premium over the
+ * uncached input rate, applied to the tokens that actually hit the cache.
+ * Null when any input is missing; zero when nothing was read from cache.
+ */
+function estimatedCacheSavings(
+	cacheAccountingKnown: boolean,
+	cacheRead: number,
+	inputUnitCost: number | null,
+	cacheReadUnitCost: number | null,
+): number | null {
+	if (!cacheAccountingKnown) return null;
+	if (cacheRead === 0) return 0;
+	if (inputUnitCost === null || cacheReadUnitCost === null) return null;
+	return cacheRead * Math.max(0, inputUnitCost - cacheReadUnitCost);
 }
 
 function effectiveInputUnitCost(
@@ -807,7 +826,7 @@ function finiteNumber(value: unknown): number {
 }
 
 export const COMMAND_NAME = "cache-hit-monitor";
-export const WIDGET_KEY = "cache-hit-monitor";
+export const WIDGET_KEY = COMMAND_NAME;
 
 export default function cacheHitMonitor(pi: ExtensionAPI): void {
 	let activeSession: ExtensionContext["sessionManager"] | undefined;
@@ -832,9 +851,7 @@ export default function cacheHitMonitor(pi: ExtensionAPI): void {
 		summaryRecords = restored.summaryRecords;
 		cacheReportingProviders.clear();
 		for (const sample of finalizedSamples) {
-			if (sample.cacheRead > 0 || sample.cacheWrite > 0) {
-				cacheReportingProviders.add(sample.provider);
-			}
+			if (hasCacheActivity(sample)) cacheReportingProviders.add(sample.provider);
 		}
 		currentEpoch = restored.currentEpoch;
 		streamingSample = undefined;
@@ -921,9 +938,7 @@ export default function cacheHitMonitor(pi: ExtensionAPI): void {
 		if (!ownsSession(ctx) || event.message.role !== "assistant") return;
 		const sample = sampleMessage(event.message, ctx);
 		if (!sample || (streamingSample && cacheSamplesEqual(streamingSample, sample))) return;
-		if (sample.cacheRead > 0 || sample.cacheWrite > 0) {
-			cacheReportingProviders.add(sample.provider);
-		}
+		if (hasCacheActivity(sample)) cacheReportingProviders.add(sample.provider);
 		streamingSample = sample;
 		publish(ctx);
 	});
@@ -933,9 +948,7 @@ export default function cacheHitMonitor(pi: ExtensionAPI): void {
 		const sample = sampleMessage(event.message, ctx);
 		streamingSample = undefined;
 		if (sample) {
-			if (sample.cacheRead > 0 || sample.cacheWrite > 0) {
-				cacheReportingProviders.add(sample.provider);
-			}
+			if (hasCacheActivity(sample)) cacheReportingProviders.add(sample.provider);
 			finalizedSamples.push(sample);
 		}
 		publish(ctx);

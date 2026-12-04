@@ -160,8 +160,8 @@ class GoalVerifyWidget implements Component {
 	}
 
 	render(_width: number): string[] {
-		// Live-state guard kept from the interval version: a mid-flight
-		// /goal pause must not keep spinning.
+		// Render from live state: a mid-flight /goal pause must not keep
+		// spinning.
 		if (!goal || goal.status !== "active") return [];
 		return [
 			`${this.theme.fg("accent", SPINNER_FRAMES[this.frame])} ${this.theme.fg("dim", this.suffix)}`,
@@ -207,7 +207,7 @@ function accumulateVerifyUsage(usage: {
 
 function startVerifySpinner(
 	ctx: ExtensionContext,
-	iteration: number,
+	completedIterations: number,
 	objective: string,
 ): void {
 	if (!ctx.hasUI) return;
@@ -216,7 +216,7 @@ function startVerifySpinner(
 	// regex/formatting every 120ms). The spinner lives in the widget row above
 	// the editor (pi's own status zone): the verifier runs while the main
 	// agent is idle, and the footer is the least noticeable surface.
-	const suffix = `goal verifying iter ${iteration + 1}${verifySummary()}: ${truncateText(objective, 32)}`;
+	const suffix = `goal verifying iter ${completedIterations + 1}${verifySummary()}: ${truncateText(objective, 32)}`;
 	verifyWidgetUI = ctx.ui;
 	if (ctx.mode === "tui") {
 		// Same-key replace auto-disposes any previous flight's timer, so
@@ -254,6 +254,11 @@ function resetState(): void {
 function truncateText(text: string, max: number): string {
 	// Display-width truncation via pi-tui (CJK/emoji aware), not code units.
 	return truncateToWidth(text.replace(/\s+/g, " ").trim(), max, "…");
+}
+
+/** One dim, unindented renderer line. */
+function dimLine(theme: ExtensionContext["ui"]["theme"], text: string): Text {
+	return new Text(theme.fg("dim", text), 0, 0);
 }
 
 function errorMessage(err: unknown): string {
@@ -969,8 +974,7 @@ export default function (pi: ExtensionAPI) {
 			// No "Goal set/replaced" toast: the kickoff message line and the
 			// footer flip already say it.
 			// Kickoff must come from the command: agent_settled never fires
-			// for the first round when the agent is idle. triggerTurn is
-			// mandatory - without it the message may only queue. The trailing
+			// for the first round when the agent is idle. The trailing
 			// waitForIdle tracks the whole loop: pi.sendMessage is a
 			// fire-and-forget wrapper, so without it print mode disposes the
 			// session the moment this handler returns and kills the run.
@@ -1066,42 +1070,36 @@ export default function (pi: ExtensionAPI) {
 			const details = (message.details ?? {}) as Partial<GoalMessageDetails>;
 			if (expanded) {
 				const text = typeof message.content === "string" ? message.content : "";
-				return new Text(theme.fg("dim", text), 0, 0);
+				return dimLine(theme, text);
 			}
 			if (details.kind === "continuation" && typeof details.iteration === "number") {
 				const next = details.nextAction?.trim() || details.objective || "";
-				return new Text(
-					theme.fg("dim", `▶ goal iter ${details.iteration}: ${truncateText(next, 40)}`),
-					0,
-					0,
+				return dimLine(
+					theme,
+					`▶ goal iter ${details.iteration}: ${truncateText(next, 40)}`,
 				);
 			}
 			// Legacy messages (written before `details` existed) carry no
-			// objective here. Sniff the old template prefix so a pre-change
+			// objective in details. Sniff the old template prefix so an old
 			// continuation is not mislabeled as a kickoff, and show the
-			// extracted objective rather than raw template text. New messages
-			// always carry details, so these branches only run for them.
+			// extracted objective rather than raw template text; a modern
+			// kickoff has details.objective and needs no sniffing.
 			const flat =
 				typeof message.content === "string"
 					? message.content.replace(/\s+/g, " ").trim()
 					: "";
 			if (flat.startsWith("[goal continuation")) {
 				const legacy = flat.match(/iteration (\d+)\] Objective: (.*?)(?= Previous verification:|$)/);
-				return new Text(
-					theme.fg("dim", `▶ goal iter ${legacy?.[1] ?? "?"}: ${truncateText(legacy?.[2] ?? flat, 40)}`),
-					0,
-					0,
+				return dimLine(
+					theme,
+					`▶ goal iter ${legacy?.[1] ?? "?"}: ${truncateText(legacy?.[2] ?? flat, 40)}`,
 				);
 			}
 			const legacyObjective = flat.match(
 				/^\[goal kickoff\] Objective: (.*?)(?= Start working toward| Work toward it now)/,
 			)?.[1];
 			const label = details.objective || legacyObjective || flat;
-			return new Text(
-				theme.fg("dim", `▶ goal kickoff: ${truncateText(label, 40)}`),
-				0,
-				0,
-			);
+			return dimLine(theme, `▶ goal kickoff: ${truncateText(label, 40)}`);
 		},
 	);
 

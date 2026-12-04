@@ -4,8 +4,8 @@
 import assert from "node:assert/strict";
 import { chmodSync, existsSync, mkdirSync, readFileSync, readdirSync, utimesSync, writeFileSync } from "node:fs";
 import { mkdtempSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { homedir, tmpdir } from "node:os";
+import { isAbsolute, join } from "node:path";
 import test, { afterEach, beforeEach, describe } from "node:test";
 
 import {
@@ -14,6 +14,8 @@ import {
     addTask,
     atomicWriteJson,
     gcRuns,
+    getAgentDir,
+    getScheduleDir,
     listRunStamps,
     listTasks,
     nextFireAnchor,
@@ -64,6 +66,56 @@ function ageDir(path: string, ageMs: number): void {
     const seconds = (Date.now() - ageMs) / 1000;
     utimesSync(path, seconds, seconds);
 }
+
+describe("getAgentDir", () => {
+    /** Run `body` with PI_CODING_AGENT_DIR set, restoring the scratch value after. */
+    function withAgentDirEnv(value: string, body: () => void): void {
+        const saved = process.env.PI_CODING_AGENT_DIR;
+        process.env.PI_CODING_AGENT_DIR = value;
+        try {
+            body();
+        } finally {
+            if (saved === undefined) delete process.env.PI_CODING_AGENT_DIR;
+            else process.env.PI_CODING_AGENT_DIR = saved;
+        }
+    }
+
+    test("expands a leading ~/ so cron and the TUI resolve the same directory", () => {
+        withAgentDirEnv("~/pi-agent", () => {
+            assert.equal(getAgentDir(), join(homedir(), "pi-agent"));
+            // The bug this locks: a verbatim "~/x" is relative, so every reader
+            // resolves it against its own cwd (TUI = project, cron = $HOME).
+            assert.ok(
+                isAbsolute(getScheduleDir()),
+                `expected an absolute path, got ${getScheduleDir()}`,
+            );
+        });
+    });
+
+    test("a bare ~ is the home directory", () => {
+        withAgentDirEnv("~", () => {
+            assert.equal(getAgentDir(), homedir());
+        });
+    });
+
+    test("~user is left alone, matching pi", () => {
+        withAgentDirEnv("~user/pi-agent", () => {
+            assert.equal(getAgentDir(), "~user/pi-agent");
+        });
+    });
+
+    test("an absolute path is returned unchanged", () => {
+        withAgentDirEnv("/tmp/some-agent-dir", () => {
+            assert.equal(getAgentDir(), "/tmp/some-agent-dir");
+        });
+    });
+
+    test("an empty value falls back under the home directory", () => {
+        withAgentDirEnv("", () => {
+            assert.equal(getAgentDir(), join(homedir(), ".pi", "agent"));
+        });
+    });
+});
 
 describe("atomicWriteJson", () => {
     test("writes pretty JSON and leaves no temp files behind", () => {

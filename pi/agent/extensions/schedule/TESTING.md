@@ -6,7 +6,7 @@
 
 | 层 | 覆盖 | 手段 | 耗时 |
 | --- | --- | --- | --- |
-| 1 单元 | cron 解析、store、run 的元数据状态机、tick 的到期计算与 crontab 块渲染 | `node --test` | ~2s |
+| 1 单元 | cron 解析、slot 判定、store、run 的元数据状态机、tick 的到期计算与 crontab 块渲染、CLI 读侧（`LAST`/`NEXT`/`missed`/argv）与 `/schedule` 的行与动作门槛 | `node --test` | ~2s |
 | 2 CLI 端到端 | `add/list/run/logs/remove/enable/disable` 真实进程 | 临时 agent 目录 + 假 `pi` 替身 | 几秒 |
 | 3 生命周期 | 超时、SIGTERM 升级、并发互斥、orphan 判定 | 慢 `pi` 替身 + `PI_SCHEDULE_TEST_*` | 十几秒 |
 | 4 crontab | `install-cron` / `uninstall-cron` 真实写回 | PATH 前置假 `crontab` | 几秒 |
@@ -53,8 +53,8 @@ node --test --test-name-pattern="uninstall" \
 node --test --watch pi/agent/extensions/schedule/tests/
 ```
 
-当前基线：`argv 7 / cli 16 / cron 20 / routing 8 / runs-view 42 / run 21 / slots 7 /
-store 40 / tick 38 = 199 pass, 0 fail`。
+当前基线：`argv 7 / cli 17 / cron 20 / routing 8 / runs-view 42 / run 21 / slots 7 /
+store 40 / tick 38 = 200 pass, 0 fail`。
 
 需要 Node ≥ 22.18（或 23.6+）来直接执行 `.ts`，不需要 `--experimental-strip-types`；
 本机 v26.10.0。

@@ -51,7 +51,7 @@ function expandField(field: string, index: number): ExpandResult {
         const stepMatch = /^\*(?:\/(\d+))?$/.exec(part);
         if (stepMatch) {
             const step = stepMatch[1] ? Number.parseInt(stepMatch[1], 10) : 1;
-            if (!(step >= 1)) return { error: "step must be >= 1" };
+            if (step < 1) return { error: "step must be >= 1" };
             if (step > max - min + 1) {
                 return {
                     error: `step ${step} exceeds the field span (${min}-${max}); smallest usable value is ${min}`,
@@ -218,6 +218,10 @@ const DAY_NAMES = [
     "Saturday",
 ];
 
+function pad2(value: number): string {
+    return String(value).padStart(2, "0");
+}
+
 function formatLocalTime(minute: number, hour: number): string {
     // January 1 — no DST gap anywhere; new Date() (today) would roll
     // 2am→3am on the one spring-forward day per year.
@@ -240,40 +244,25 @@ export function cronToHuman(cron: string): string {
         string,
     ];
 
+    const dayAndMonthWild = dayOfMonth === "*" && month === "*";
+    const restWildcard = dayAndMonthWild && dayOfWeek === "*";
+
     const everyMinMatch = /^\*\/(\d+)$/.exec(minute);
-    if (
-        everyMinMatch &&
-        hour === "*" &&
-        dayOfMonth === "*" &&
-        month === "*" &&
-        dayOfWeek === "*"
-    ) {
+    if (everyMinMatch && hour === "*" && restWildcard) {
         const n = Number.parseInt(everyMinMatch[1], 10);
         return n === 1 ? "Every minute" : `Every ${n} minutes`;
     }
 
-    if (
-        /^\d+$/.test(minute) &&
-        hour === "*" &&
-        dayOfMonth === "*" &&
-        month === "*" &&
-        dayOfWeek === "*"
-    ) {
+    if (/^\d+$/.test(minute) && hour === "*" && restWildcard) {
         const m = Number.parseInt(minute, 10);
-        return m === 0 ? "Every hour" : `Every hour at :${m.toString().padStart(2, "0")}`;
+        return m === 0 ? "Every hour" : `Every hour at :${pad2(m)}`;
     }
 
     const everyHourMatch = /^\*\/(\d+)$/.exec(hour);
-    if (
-        /^\d+$/.test(minute) &&
-        everyHourMatch &&
-        dayOfMonth === "*" &&
-        month === "*" &&
-        dayOfWeek === "*"
-    ) {
+    if (/^\d+$/.test(minute) && everyHourMatch && restWildcard) {
         const n = Number.parseInt(everyHourMatch[1], 10);
         const m = Number.parseInt(minute, 10);
-        const suffix = m === 0 ? "" : ` at :${m.toString().padStart(2, "0")}`;
+        const suffix = m === 0 ? "" : ` at :${pad2(m)}`;
         return n === 1 ? `Every hour${suffix}` : `Every ${n} hours${suffix}`;
     }
 
@@ -281,15 +270,15 @@ export function cronToHuman(cron: string): string {
     const m = Number.parseInt(minute, 10);
     const h = Number.parseInt(hour, 10);
 
-    if (dayOfMonth === "*" && month === "*" && dayOfWeek === "*") {
+    if (restWildcard) {
         return `Every day at ${formatLocalTime(m, h)}`;
     }
-    if (dayOfMonth === "*" && month === "*" && /^\d$/.test(dayOfWeek)) {
+    if (dayAndMonthWild && /^\d$/.test(dayOfWeek)) {
         const dayIndex = Number.parseInt(dayOfWeek, 10) % 7;
         const dayName = DAY_NAMES[dayIndex];
         if (dayName) return `Every ${dayName} at ${formatLocalTime(m, h)}`;
     }
-    if (dayOfMonth === "*" && month === "*" && dayOfWeek === "1-5") {
+    if (dayAndMonthWild && dayOfWeek === "1-5") {
         return `Weekdays at ${formatLocalTime(m, h)}`;
     }
     return cron;

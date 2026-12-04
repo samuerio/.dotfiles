@@ -59,14 +59,31 @@ interface CompactionFiles {
 /**
  * Identical config/credential-class failures are warned once per session;
  * distinct messages (transient auth vs config) latch separately.
+ *
+ * The set lives in a closure rather than at module scope because pi reuses the
+ * evaluated module across sessions: `/new` builds a new resource loader whose
+ * `loaded` flag is still false, so `clearExtensionCache()` is skipped, the
+ * cached factory is re-invoked and only the module closure survives. A
+ * module-level set would silence the warning in every session after the first
+ * one that hit the failure.
  */
-const warnedMessages = new Set<string>();
+export function createWarnOnce(): (ctx: ExtensionContext, message: string) => void {
+	let sessionId: string | undefined;
+	const warned = new Set<string>();
 
-function warnOnce(ctx: ExtensionContext, message: string): void {
-	if (warnedMessages.has(message)) return;
-	warnedMessages.add(message);
-	ctx.ui.notify(`worker compaction unavailable: ${message}`, "warning");
+	return (ctx, message) => {
+		const current = ctx.sessionManager.getSessionId();
+		if (current !== sessionId) {
+			warned.clear();
+			sessionId = current;
+		}
+		if (warned.has(message)) return;
+		warned.add(message);
+		ctx.ui.notify(`worker compaction unavailable: ${message}`, "warning");
+	};
 }
+
+const warnOnce = createWarnOnce();
 
 /** merge last compaction entry's details into preparation.fileOps */
 function repairFileOpsChain(branchEntries: SessionEntry[], preparation: Parameters<typeof compact>[0]): void {

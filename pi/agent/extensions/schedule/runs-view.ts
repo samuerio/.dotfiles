@@ -82,9 +82,7 @@ export function describeRunState(run: ActiveRun): string {
             effective === "orphan" && metadata.pgid ? `orphan (pgid ${metadata.pgid})` : effective;
         return `${mark} ${elapsedSince(metadata.startedAt)}`;
     }
-    const exit = metadata.exitCode === null || metadata.exitCode === undefined
-        ? "-"
-        : String(metadata.exitCode);
+    const exit = metadata.exitCode ?? "-";
     const when = relativeTime(metadata.finishedAt ?? metadata.startedAt);
     const head = `${effective} (exit ${exit}) ${when}`;
     return metadata.error ? `${head} · ${truncate(metadata.error, ERROR_LABEL_WIDTH)}` : head;
@@ -486,7 +484,7 @@ export function buildRows(now = new Date()): ListRow[] {
             cron: task.cron,
             schedule: cronToHuman(task.cron),
             enabled: task.enabled,
-            once: Boolean(task.once),
+            once: task.once,
             next: nextText(next),
             last: lastText(missed, newest),
             state: newest ? describeState(newest.effective, newest.metadata) : "idle",

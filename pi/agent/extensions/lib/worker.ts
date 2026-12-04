@@ -47,9 +47,12 @@ function getGlobalModesPath(): string {
 }
 
 function normalizeThinkingLevel(level: unknown): ThinkingLevel | undefined {
-	return THINKING_LEVELS.includes(level as ThinkingLevel)
-		? (level as ThinkingLevel)
-		: undefined;
+	return THINKING_LEVELS.includes(level as ThinkingLevel) ? (level as ThinkingLevel) : undefined;
+}
+
+/** Probe an unknown JSON value as a plain record; anything else is undefined. */
+function asRecord(value: unknown): Record<string, unknown> | undefined {
+	return value && typeof value === "object" ? (value as Record<string, unknown>) : undefined;
 }
 
 /** Extract `{provider, modelId, thinkingLevel}` from a roles pin. */
@@ -76,23 +79,15 @@ export function loadWorkerModeSpec(cwd: string): ModeSpec | null {
 		} catch {
 			continue;
 		}
-		const obj = parsed && typeof parsed === "object" ? (parsed as Record<string, unknown>) : undefined;
-		if (!obj) continue;
-		const modes = obj.modes;
-		if (!modes || typeof modes !== "object") continue;
-		const currentMode =
-			typeof obj.currentMode === "string" ? obj.currentMode : undefined;
-		if (!currentMode) continue;
-		const spec = (modes as Record<string, unknown>)[currentMode];
-		if (!spec || typeof spec !== "object") continue;
-		const roles = (spec as Record<string, unknown>).roles;
-		if (roles && typeof roles === "object") {
-			const pin = (roles as Record<string, unknown>).subagents;
-			if (pin && typeof pin === "object") {
-				const resolved = pinToSpec(pin as Record<string, unknown>);
-				if (resolved) return resolved;
-			}
-		}
+		const config = asRecord(parsed);
+		const modes = asRecord(config?.modes);
+		const currentMode = typeof config?.currentMode === "string" ? config.currentMode : undefined;
+		if (!modes || !currentMode) continue;
+		const roles = asRecord(asRecord(modes[currentMode])?.roles);
+		const pin = asRecord(roles?.subagents);
+		if (!pin) continue;
+		const resolved = pinToSpec(pin);
+		if (resolved) return resolved;
 	}
 	return null;
 }
@@ -112,13 +107,10 @@ export function sessionHeaders(
 	} catch {
 		// ignore malformed URLs
 	}
-	if (
-		model.provider !== "opencode" &&
-		model.provider !== "opencode-go" &&
-		!hostMatches
-	) {
-		return {};
-	}
+	// Attach for opencode providers, or when another provider is proxied through
+	// their host.
+	const isOpencodeProvider = model.provider === "opencode" || model.provider === "opencode-go";
+	if (!isOpencodeProvider && !hostMatches) return {};
 	return { "x-opencode-session": sessionId, "x-opencode-client": "pi" };
 }
 

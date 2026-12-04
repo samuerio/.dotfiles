@@ -35,11 +35,11 @@ export function slotVerdict(cron: string, anchor: Date, now: Date): SlotVerdict 
 
     // `first` alone is not enough: the anchor may be far behind while a slot
     // inside the window is still runnable. Example: an every-5-minutes task
-    // (`*` slash `5`) with anchor 12:00, now 12:40 and a 10-minute window —
-    // `first` (12:05) is long gone, but `nextCron(12:30)` (12:35) is inside the
-    // window, so the verdict is `due` and the whole backlog is coalesced into
-    // that one dispatch. Resuming from the newer of anchor/cutoff is what finds
-    // it; `nextCron` is strictly after its argument, so a slot exactly on the
+    // (`*/5`) with anchor 12:00, now 12:40 and a 10-minute window — `first`
+    // (12:05) is long gone, but `nextCron(12:30)` (12:35) is inside the window,
+    // so the verdict is `due` and the whole backlog is coalesced into that one
+    // dispatch. Resuming from the newer of anchor/cutoff is what finds it;
+    // `nextCron` is strictly after its argument, so a slot exactly on the
     // cutoff is already missed.
     const cutoff = new Date(nowMs - CATCHUP_MS);
     const resumeFrom = anchor.getTime() > cutoff.getTime() ? anchor : cutoff;

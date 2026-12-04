@@ -81,14 +81,18 @@ import {
 	keyHint,
 	sessionEntryToContextMessages,
 	type SessionEntry,
+	type Theme,
+	type ToolRenderResultOptions,
 } from "@earendil-works/pi-coding-agent";
 import { Text } from "@earendil-works/pi-tui";
 import { Type } from "typebox";
-import { expandHome, loadSessionEntries, resolveSessionRef, textOf } from "./lib/session-common.ts";
+import { loadSessionEntries, resolveSessionRef, textOf } from "./lib/session-common.ts";
 
 const TOOL_CALL_ARGS_PREVIEW = 120;
 const TOOL_RESULT_ERROR_PREVIEW = 300;
 const BASH_OUTPUT_PREVIEW = 300;
+/** Collapsed result preview: how many visual lines of the body stay visible. */
+const COLLAPSED_PREVIEW_LINES = 5;
 
 // ============================================================================
 // Section 1: read_session
@@ -128,9 +132,14 @@ export interface ReadSessionDetails {
 	messageCount: number;
 }
 
+/** Collapse every whitespace run to one space and trim the ends. */
+function collapseWhitespace(text: string): string {
+	return text.replace(/\s+/g, " ").trim();
+}
+
 /** One-line, whitespace-collapsed preview. */
 function preview(text: string, max: number): string {
-	const line = text.replace(/\s+/g, " ").trim();
+	const line = collapseWhitespace(text);
 	return line.length > max ? `${line.slice(0, max)}...` : line;
 }
 
@@ -142,6 +151,12 @@ function formatSize(chars: number): string {
 	if (chars < 1024) return `${chars}B`;
 	if (chars < 1024 * 1024) return `${(chars / 1024).toFixed(1)}KB`;
 	return `${(chars / (1024 * 1024)).toFixed(1)}MB`;
+}
+
+/** Trailing envelope line: bracketed, space-joined, absent parts dropped. */
+function envelopeLine(parts: readonly (string | undefined)[]): string {
+	const present = parts.filter((part): part is string => part !== undefined);
+	return `[${present.join(" ")}]`;
 }
 
 function formatToolCallArgs(args: Record<string, unknown>): string {
@@ -198,9 +213,9 @@ function formatTranscript(
 						if (text) lines.push(text);
 					} else if (part.type === "toolCall") {
 						const cid = shortToolCallId(part.id);
-						const tail = [cid ? `[${cid}]` : undefined, idTag].filter(Boolean).join(" ");
-						const body = `${part.name}(${formatToolCallArgs(part.arguments)})`;
-						lines.push(tail ? `→ ${body} ${tail}` : `→ ${body}`);
+						const handles = [cid ? `[${cid}]` : undefined, idTag].filter(Boolean).join(" ");
+						const call = `→ ${part.name}(${formatToolCallArgs(part.arguments)})`;
+						lines.push(handles ? `${call} ${handles}` : call);
 					}
 					// thinking parts are skipped
 				}
@@ -213,8 +228,8 @@ function formatTranscript(
 				// results); id= is the session-entry drill handle for
 				// read_session_entry. The trailing ~size is the result text
 				// length (chars), telling the reader which stubs are worth
-				// drilling and which are not. Errors keep a short preview
-				// No annotation (zip dropped) → no stub, as before.
+				// drilling. Errors keep a short preview instead, and a result
+				// whose annotation was dropped (misaligned zip) renders no stub.
 				const note = annotations.get(index);
 				const callKey = shortToolCallId(msg.toolCallId);
 				const cid = callKey ? `[${callKey}] ` : "";
@@ -243,7 +258,7 @@ function formatTranscript(
 				// The marker is EXPLICIT for a reason: a bare `...` ending has
 				// been misread as a truncated transcript.
 				const note = annotations.get(index);
-				const full = msg.output ? msg.output.replace(/\s+/g, " ").trim() : "";
+				const full = msg.output ? collapseWhitespace(msg.output) : "";
 				const output =
 					full.length > BASH_OUTPUT_PREVIEW
 						? `${full.slice(0, BASH_OUTPUT_PREVIEW)}${note ? ` ⋯ [truncated, full output: read_session_entry ${note}]` : " ⋯ [truncated]"}`
@@ -366,14 +381,14 @@ export async function readSession(
 		context.model?.provider && context.model?.modelId
 			? `model=${context.model.provider}/${context.model.modelId}`
 			: undefined,
-	].filter((part): part is string => part !== undefined);
+	];
 
 	const transcript = formatTranscript(context.messages, annotations);
 	// Envelope is a tail footnote, not a header: it is provenance metadata
 	// (file, counts, model), while the collapsed TUI preview shows the first
 	// visual lines — those should be transcript content, not metadata. One
 	// blank line separates body and footnote.
-	const text = `${transcript || "(no messages)"}\n\n[${envelopeParts.join(" ")}]`;
+	const text = `${transcript || "(no messages)"}\n\n${envelopeLine(envelopeParts)}`;
 
 	return {
 		text,
@@ -510,10 +525,10 @@ export async function readSessionCompaction(
 		`entries=${sessionEntries.length}`,
 		`messages=${messages.length}`,
 		`span=${firstRaw?.id ?? "?"}..${target.firstKeptEntryId}`,
-	].filter((part): part is string => part !== undefined);
+	];
 
 	// Tail footnote envelope, same rationale as read_session.
-	const text = `${body}\n\n[${envelopeParts.join(" ")}]`;
+	const text = `${body}\n\n${envelopeLine(envelopeParts)}`;
 
 	return {
 		text,
@@ -701,35 +716,43 @@ export async function readSessionEntry(
 				"and in the truncation marker of folded ## bash (exit=N) blocks in read_session output.",
 		);
 	}
-	let body: string;
-	let kind: ReadEntryDetails["kind"];
-	let kindDetails: Partial<ReadEntryDetails> = {};
+	/**
+	 * Details carry the resolved kind plus whatever identity fields that kind
+	 * adds. No envelope is returned: the caller just saw this entry's stub in
+	 * the read_session transcript (tool name, call id, command, exit code are
+	 * on the stub line / block header), so identity metadata stays here for
+	 * TUI/debugging instead of being echoed back into the body.
+	 */
+	const detailsFor = (
+		kind: ReadEntryDetails["kind"],
+		extra: Partial<ReadEntryDetails> = {},
+	): ReadEntryDetails => ({ path: filePath, entryCount: sessionEntries.length, kind, ...extra });
+
 	if (target.type === "custom_message") {
 		// details is extension-internal metadata (never sent to the LLM), so
 		// it is deliberately NOT rendered into the body; it surfaces only via
 		// the customType/display fields in the returned details.
-		body =
+		const text =
 			typeof target.content === "string"
 				? target.content
 				: target.content
 						.map((part) => (part.type === "text" && typeof part.text === "string" ? part.text : ""))
-						.filter((text) => text !== "")
+						.filter((part) => part !== "")
 						.join("\n\n");
-		if (!body.trim()) body = "(no text content)";
-		kind = "customMessage";
-		kindDetails = { customType: target.customType, display: target.display };
-		return { text: body, details: { path: filePath, entryCount: sessionEntries.length, kind, ...kindDetails } };
-	} else if (target.type === "branch_summary") {
+		return {
+			text: text.trim() ? text : "(no text content)",
+			details: detailsFor("customMessage", { customType: target.customType, display: target.display }),
+		};
+	}
+	if (target.type === "branch_summary") {
 		// The upstream projection only emits a message when summary exists;
 		// a missing summary means there is nothing to drill into.
 		if (!target.summary) {
 			throw new Error(`read_session_entry: branch_summary entry "${entryId}" carries no summary.`);
 		}
-		body = target.summary;
-		kind = "branchSummary";
-		kindDetails = { fromId: target.fromId };
-		return { text: body, details: { path: filePath, entryCount: sessionEntries.length, kind, ...kindDetails } };
-	} else if (target.type === "compaction") {
+		return { text: target.summary, details: detailsFor("branchSummary", { fromId: target.fromId }) };
+	}
+	if (target.type === "compaction") {
 		// Compaction entries DO project (compactionSummary blocks in
 		// read_session, annotated id= tokensBefore=) and DO have drillable
 		// content — just not here: read_session_compaction reconstructs the
@@ -737,58 +760,55 @@ export async function readSessionEntry(
 		throw new Error(
 			`read_session_entry: entry "${entryId}" is a compaction entry. Use read_session_compaction for compaction entries.`,
 		);
-	} else if (target.type !== "message") {
+	}
+	if (target.type !== "message") {
 		throw new Error(
 			`read_session_entry: entry "${entryId}" is a ${target.type} entry; ${target.type} entries are ` +
 				"state metadata that do not project into the transcript and carry no drillable content.",
 		);
 	}
-	const msg = target.message;
 
+	const msg = target.message;
 	if (msg.role === "toolResult") {
-		const toolMsg: ToolResultAgentMessage = msg;
-		body = renderToolResultContent(toolMsg) || "(empty tool result)";
-		kind = "toolResult";
-		kindDetails = { tool: toolMsg.toolName, callId: toolMsg.toolCallId, isError: toolMsg.isError };
-	} else if (msg.role === "bashExecution") {
-		const bashMsg: BashExecutionAgentMessage = msg;
-		body = renderBashExecutionContent(bashMsg) || "(no output)";
-		kind = "bashExecution";
-		kindDetails = { command: bashMsg.command, exitCode: bashMsg.exitCode };
-	} else if (msg.role === "assistant") {
-		const assistantMsg: AssistantAgentMessage = msg;
-		body = renderAssistantToolCallsContent(assistantMsg);
-		kind = "toolCall";
-		if (!body) {
+		return {
+			text: renderToolResultContent(msg) || "(empty tool result)",
+			details: detailsFor("toolResult", {
+				tool: msg.toolName,
+				callId: msg.toolCallId,
+				isError: msg.isError,
+			}),
+		};
+	}
+	if (msg.role === "bashExecution") {
+		return {
+			text: renderBashExecutionContent(msg) || "(no output)",
+			details: detailsFor("bashExecution", { command: msg.command, exitCode: msg.exitCode }),
+		};
+	}
+	if (msg.role === "assistant") {
+		const text = renderAssistantToolCallsContent(msg);
+		if (!text) {
 			throw new Error(
 				`read_session_entry: assistant entry "${entryId}" carries no tool calls (its text is already rendered in full by read_session).`,
 			);
 		}
-		const calls = assistantMsg.content.filter((part) => part.type === "toolCall").length;
-		kindDetails = {
-			calls,
-			preview: assistantMsg.content
-				.filter((part) => part.type === "toolCall")
-				.map((part) => `${part.name} ${JSON.stringify(part.arguments)}`)
-				.join("\n"),
+		const calls = msg.content.filter((part) => part.type === "toolCall");
+		return {
+			text,
+			details: detailsFor("toolCall", {
+				calls: calls.length,
+				preview: calls.map((part) => `${part.name} ${JSON.stringify(part.arguments)}`).join("\n"),
+			}),
 		};
-	} else if (msg.role === "user") {
+	}
+	if (msg.role === "user") {
 		// Defensive: search hits should only ever land here for entries that
 		// carry text, but handle the empty case instead of returning "".
-		body = textOf(msg.content) || "(no text)";
-		kind = "user";
-		kindDetails = {};
-	} else {
-		throw new Error(
-			`read_session_entry: entry "${entryId}" is a message with unexpected role "${msg.role}"; only toolResult, bashExecution, and assistant-with-toolCalls messages carry drillable content.`,
-		);
+		return { text: textOf(msg.content) || "(no text)", details: detailsFor("user") };
 	}
-
-	// No envelope: the caller just saw this entry's stub in the read_session
-	// transcript (tool name, call id, command, exit code are all on the stub
-	// line / block header), so echoing them back adds nothing. Identity
-	// metadata stays in details for TUI/debugging.
-	return { text: body, details: { path: filePath, entryCount: sessionEntries.length, kind, ...kindDetails } };
+	throw new Error(
+		`read_session_entry: entry "${entryId}" is a message with unexpected role "${msg.role}"; only toolResult, bashExecution, and assistant-with-toolCalls messages carry drillable content.`,
+	);
 }
 
 // ============================================================================
@@ -799,42 +819,39 @@ export async function readSessionEntry(
  * Shared result renderer for the session viewers. ToolExecutionComponent
  * stacks the call line and the result with no gap, so the renderer
  * self-supplies the leading blank line (same trick as the built-in
- * bash/read renderers). Collapsed: FIRST 5 visual lines at the current
- * terminal width (long lines wrap first, so the preview never exceeds 5
- * screen rows), plus the read renderer's "more lines" hint. Built as a
- * width-aware component because ToolRenderResultOptions carries no width.
+ * bash/read renderers). Collapsed: the first COLLAPSED_PREVIEW_LINES visual
+ * lines at the current terminal width (long lines wrap first, so the preview
+ * never exceeds that many screen rows), plus the read renderer's "more lines"
+ * hint. Built as a width-aware component because ToolRenderResultOptions
+ * carries no width.
  */
-function renderSessionResult(styled: string, expanded: boolean, theme: any) {
-	if (!expanded) {
-		const state: { width?: number; lines?: string[]; skipped?: number } = {};
-		const lead = [""];
-		return {
-			render: (width: number) => {
-				if (state.lines === undefined || state.width !== width) {
-					const all = new Text(styled, 0, 0).render(width);
-					state.lines = all.slice(0, 5);
-					state.skipped = Math.max(0, all.length - 5);
-					state.width = width;
-				}
-				const hint =
-					state.skipped && state.skipped > 0
-						? [
-								theme.fg("muted", `... (${state.skipped} more lines,`) +
-									` ${keyHint("app.tools.expand", "to expand")}` +
-									theme.fg("muted", ")"),
-							]
-						: [];
-				return [...lead, ...state.lines, ...hint];
-			},
-			invalidate: () => {
-				state.width = undefined;
-				state.lines = undefined;
-				state.skipped = undefined;
-			},
-		};
-	}
+function renderSessionResult(styled: string, expanded: boolean, theme: Theme) {
 	// Expanded: full content.
-	return new Text(`\n${styled}`, 0, 0);
+	if (expanded) return new Text(`\n${styled}`, 0, 0);
+	// Collapsed: re-render at the current width so long lines wrap first, then
+	// keep the first COLLAPSED_PREVIEW_LINES visual lines plus the skip hint.
+	let renderedWidth: number | undefined;
+	let lines: string[] = [];
+	let skipped = 0;
+	return {
+		render: (width: number) => {
+			if (renderedWidth !== width) {
+				const all = new Text(styled, 0, 0).render(width);
+				lines = all.slice(0, COLLAPSED_PREVIEW_LINES);
+				skipped = Math.max(0, all.length - COLLAPSED_PREVIEW_LINES);
+				renderedWidth = width;
+			}
+			if (skipped === 0) return ["", ...lines];
+			const hint =
+				theme.fg("muted", `... (${skipped} more lines,`) +
+				` ${keyHint("app.tools.expand", "to expand")}` +
+				theme.fg("muted", ")");
+			return ["", ...lines, hint];
+		},
+		invalidate: () => {
+			renderedWidth = undefined;
+		},
+	};
 }
 
 /**
@@ -854,11 +871,20 @@ function shortenPath(p: string): string {
 }
 
 /**
+ * The slice of pi's render-call context (`ToolRenderContext`) these renderers
+ * read: the previously allocated component for this row, whose text is
+ * replaced in place.
+ */
+interface RenderCallContext {
+	lastComponent?: unknown;
+}
+
+/**
  * Drill-call line builder shared by all three session tools' renderCall:
  * bold toolTitle + muted argument summary, reusing the component slot the
  * harness already allocated.
  */
-function drillCallComponent(theme: any, context: any, title: string, muted: string) {
+function drillCallComponent(theme: Theme, context: RenderCallContext, title: string, muted: string) {
 	const text = theme.fg("toolTitle", theme.bold(`${title} `)) + theme.fg("muted", muted);
 	const component = (context.lastComponent as Text | undefined) ?? new Text("", 0, 0);
 	component.setText(text);
@@ -873,7 +899,12 @@ function drillCallComponent(theme: any, context: any, title: string, muted: stri
  * immediately follow a read_session call, so the session context is
  * implied.
  */
-function renderDrillCall(toolName: string, args: Record<string, unknown>, theme: any, context: any) {
+function renderDrillCall(
+	toolName: string,
+	args: Record<string, unknown>,
+	theme: Theme,
+	context: RenderCallContext,
+) {
 	const entryId = typeof args.entryId === "string" ? args.entryId : "";
 	const shortId = entryId ? entryId.slice(0, 8) : "?";
 	return drillCallComponent(theme, context, toolName, shortId);
@@ -887,12 +918,15 @@ function renderDrillCall(toolName: string, args: Record<string, unknown>, theme:
  * helper. Error results dye the whole message error-colored with no
  * leading blank, matching read_session_entry's throw path.
  */
-function renderTranscriptResult(result: any, opts: { expanded: boolean }, theme: any, context: any) {
-	const content = result.content
-		.map((part: any) => (part.type === "text" && typeof part.text === "string" ? part.text : ""))
-		.join("");
+function renderTranscriptResult(
+	result: AgentToolResult<unknown>,
+	opts: ToolRenderResultOptions,
+	theme: Theme,
+	context: { isError: boolean },
+) {
+	const content = result.content.map((part) => (part.type === "text" ? part.text : "")).join("");
 	if (context.isError) return new Text(theme.fg("error", content), 0, 0);
-	const styled = content.split("\n").map((line: string) => theme.fg("toolOutput", line)).join("\n");
+	const styled = content.split("\n").map((line) => theme.fg("toolOutput", line)).join("\n");
 	return renderSessionResult(styled, opts.expanded, theme);
 }
 
@@ -961,9 +995,7 @@ export default function (pi: ExtensionAPI) {
 
 		renderResult(result, { expanded }, theme, context) {
 			const d = result.details as ReadEntryDetails | undefined;
-			const content = result.content
-				.map((part) => (part.type === "text" && typeof part.text === "string" ? part.text : ""))
-				.join("");
+			const content = result.content.map((part) => (part.type === "text" ? part.text : "")).join("");
 			// Throw path: createErrorToolResult wipes details to {}. Fall back
 			// to the raw message, dyed error-colored (no kind to show).
 			if (!d?.kind) {

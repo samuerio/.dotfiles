@@ -13,7 +13,7 @@
  *   metadata.json  run metadata (state machine below)
  *   output.log     stdout+stderr, streamed through a raw fd
  *
- * Metadata state machine (see the plan's decision 15):
+ * Metadata state machine:
  *
  *   starting ──spawn ok──▶ running ──exit──▶ exited
  *      │                     │
@@ -570,8 +570,8 @@ export async function executeRun(options: ExecuteRunOptions): Promise<number> {
     });
     const startedAt = new Date().toISOString();
 
-    // 2. Declare occupancy *before* spawning (decision 15): the window between
-    //    claim and first metadata write must not look idle to another tick.
+    // 2. Declare occupancy *before* spawning: the window between claim and
+    //    first metadata write must not look idle to another tick.
     const starting: RunMetadata = {
         version: 1,
         taskId: options.taskId,
@@ -645,6 +645,8 @@ export async function executeRun(options: ExecuteRunOptions): Promise<number> {
 
     const exitPromise = waitForExit(child);
     let exitInfo: ExitInfo | undefined;
+    // Registered before `withDeadline`'s callback below, so a settled
+    // `exitPromise` fills `exitInfo` before the deadline can report the exit.
     void exitPromise.then((info) => {
         exitInfo = info;
     });

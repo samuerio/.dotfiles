@@ -5,9 +5,8 @@
  * function takes the repo root explicitly (no module state), so tests
  * target a scratch directory without hooks.
  *
- * Moved out of index.ts; only the env-singleton lookup became a
- * parameter. The critical-section semantics (read-modify-write + atomic
- * rename + post-write verification) are race-documented in
+ * The critical-section semantics (read-modify-write + atomic rename +
+ * post-write verification) are race-documented in
  * .pi/spec/20261027-194442-loop-claude-alignment/plan.md — do not "improve"
  * them here without re-reading that spec.
  */
@@ -98,7 +97,7 @@ export async function readTaskFile(repoRoot: string): Promise<ReadResult> {
 
 /** Atomic write: unique temp name (pid + random — two processes sharing a
  * fixed .tmp would rename onto each other's half-written file), then rename.
- * Also used by the owner lease's adopt path. */
+ * Also used by the owner lease's idempotent re-acquire rewrite. */
 export async function atomicWriteFile(filePath: string, contents: string): Promise<void> {
     await mkdir(path.dirname(filePath), { recursive: true });
     const temporaryPath = `${filePath}.${process.pid}.${randomBytes(6).toString("hex")}.tmp`;

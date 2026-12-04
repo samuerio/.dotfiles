@@ -4,7 +4,7 @@ import type {
 } from "@earendil-works/pi-coding-agent";
 import { fuzzyFilter, type AutocompleteItem } from "@earendil-works/pi-tui";
 
-// ─── Action definitions (prompts migrated verbatim from agents/skills/explain/SKILL.md) ───
+// ─── Action definitions ──────────────────────────────────────────
 
 interface ExplainAction {
 	value: string; // flag spelling, e.g. "--what"; parsed by exact match only

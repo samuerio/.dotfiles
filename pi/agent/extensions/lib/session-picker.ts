@@ -122,10 +122,11 @@ export async function pickSession(
 	};
 
 	// label from the tracked map; path fallback for the mutation race.
-	const preview = options.onPreview
+	const { onPreview } = options;
+	const preview = onPreview
 		? (sessionPath: string) => {
 				const info = infoByPath.get(sessionPath);
-				return options.onPreview?.(sessionPath, info ? sessionDisplayLabel(info) : sessionPath);
+				return onPreview(sessionPath, info ? sessionDisplayLabel(info) : sessionPath);
 			}
 		: undefined;
 

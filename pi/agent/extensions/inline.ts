@@ -1,5 +1,4 @@
 import {
-    type AssistantMessage,
     type UserMessage,
 } from "@earendil-works/pi-ai/compat";
 import type {
@@ -14,6 +13,7 @@ import { homedir } from "node:os";
 import { isAbsolute, join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
+    extractText,
     resolveWorkerModel,
     workerComplete,
 } from "./lib/worker.ts";
@@ -22,8 +22,12 @@ type ExtensionUI = ExtensionCommandContext["ui"];
 
 // Absolute path of this extension's own source file. Its PI!:/PI?: occurrences
 // live only inside prompt/description strings (self-referential noise), never
-// real markers. Used to filter them out of rg scan output before describing.
+// real markers, so the scan excludes the file (see selfExcludeGlobs).
 const SELF_PATH = fileURLToPath(import.meta.url);
+
+// Sentinel the extractor returns when the scan holds no genuine markers; it
+// carries no <pi-task>, so it falls through the same path as an empty result.
+const NO_GENUINE_MARKERS = "NO_GENUINE_MARKERS";
 
 const SYSTEM_PROMPT = `Identify genuine PI!: and PI?: task comments in rg -A6 -n -H output.
 
@@ -47,7 +51,7 @@ Rules:
 - Do not XML-escape or otherwise rewrite the block.
 
 If no genuine markers remain, output exactly:
-NO_GENUINE_MARKERS`;
+${NO_GENUINE_MARKERS}`;
 
 const FRAMING_HEADER = `The following PI!: and PI?: markers are tasks from one file. Complete every <pi-task> in order.
 
@@ -65,8 +69,6 @@ Only remove the markers listed below; leave markers from other files untouched.`
 // read as background, and the model guesses at vague markers instead.
 const PI_ACTION_HINT =
     "<pi-hint>If this request is unclear, ask me instead of guessing.</pi-hint>";
-
-const NO_GENUINE_MARKERS = "NO_GENUINE_MARKERS";
 
 const INLINE_STATE_KEY = "inline-state";
 
@@ -87,14 +89,6 @@ interface InlineGroup {
 interface InlineBatchState {
     groups: InlineGroup[];
     nextIndex: number;
-}
-
-function extractText(response: AssistantMessage): string {
-    return response.content
-        .filter((c): c is { type: "text"; text: string } => c.type === "text")
-        .map((c) => c.text)
-        .join("\n")
-        .trim();
 }
 
 // --- State management ---
@@ -203,28 +197,23 @@ function isActionTask(task: InlineTask): boolean {
 function groupTasks(tasks: InlineTask[]): InlineGroup[] {
     const byFile = new Map<string, InlineTask[]>();
     for (const t of tasks) {
-        if (!byFile.has(t.file)) {
-            byFile.set(t.file, []);
+        const group = byFile.get(t.file);
+        if (group) {
+            group.push(t);
+        } else {
+            byFile.set(t.file, [t]);
         }
-        byFile.get(t.file)!.push(t);
     }
-    // preserve discovery order of first appearance
-    const order: string[] = [];
-    for (const t of tasks) {
-        if (!order.includes(t.file)) order.push(t.file);
-    }
-    return order.map((file) => ({
-        file,
-        tasks: byFile.get(file)!,
-    }));
+    // Map iteration keeps the first-appearance order of the files.
+    return [...byFile].map(([file, fileTasks]) => ({ file, tasks: fileTasks }));
 }
 
 function resolveScanPath(inputPath: string, cwd: string): string {
-    let p = inputPath;
-    if (p === "~") p = homedir();
-    else if (p.startsWith("~/")) p = join(homedir(), p.slice(2));
-    if (!isAbsolute(p)) p = resolve(cwd, p);
-    return resolve(p);
+    if (inputPath === "~") return homedir();
+    const expanded = inputPath.startsWith("~/")
+        ? join(homedir(), inputPath.slice(2))
+        : inputPath;
+    return resolve(cwd, expanded);
 }
 
 type ScanPathResult =
@@ -257,10 +246,9 @@ function formatGroupContent(group: InlineGroup): string {
     return `${FRAMING_HEADER}\n\n${tasksText}`;
 }
 
-// Glob patterns that tell rg to skip this extension's own source. Its
-// PI!:/PI?: occurrences live only inside prompt/description strings
-// (self-referential noise), never real markers. Excluding at scan time is
-// cheaper and more reliable than filtering rg output after the fact.
+// rg globs telling the scan to skip this extension's own source (SELF_PATH).
+// Excluding at scan time is cheaper and more reliable than filtering rg output
+// after the fact.
 function selfExcludeGlobs(cwd: string): string[] {
     const globs: string[] = [];
     const basename = SELF_PATH.split("/").pop();
@@ -386,7 +374,7 @@ export default function (pi: ExtensionAPI) {
                     `inline describe failed: ${response.errorMessage ?? response.stopReason}`,
                 );
             }
-            const text = extractText(response);
+            const text = extractText(response).trim();
             if (!text) throw new Error("Empty inline result");
             return text;
         };
@@ -438,7 +426,11 @@ export default function (pi: ExtensionAPI) {
             return;
         }
 
-        const formatted: string | null = await ctx.ui.custom<string | null>(
+        // A worker failure used to resolve the same null an Esc produces, so the
+        // caller could not tell them apart and reported "Cancelled" right below
+        // the describe error. The failure rides out through done: once the
+        // component mounts, nothing else can settle this promise.
+        const described = await ctx.ui.custom<string | { error: string } | null>(
             (tui, theme, _kb, done) => {
                 const loader = new BorderedLoader(
                     tui,
@@ -448,28 +440,32 @@ export default function (pi: ExtensionAPI) {
                 loader.onAbort = () => done(null);
                 describe(scanOutput, loader.signal)
                     .then(done)
-                    .catch((err) => {
-                        ctx.ui.notify(`Inline failed: ${err.message}`, "error");
-                        done(null);
-                    });
+                    .catch((err) =>
+                        done({ error: err instanceof Error ? err.message : String(err) }),
+                    );
                 return loader;
             },
         );
 
-        if (formatted === null) {
+        if (described === null) {
             ctx.ui.notify("Cancelled", "info");
             return;
         }
+
+        if (typeof described === "object") {
+            ctx.ui.notify(`Inline failed: ${described.error}`, "error");
+            return;
+        }
+
+        const formatted = described;
+
         if (!formatted) {
             ctx.ui.notify("Empty inline result", "error");
             return;
         }
-        if (formatted === NO_GENUINE_MARKERS) {
-            ctx.ui.notify("No genuine markers (all matches are docs)", "info");
-            setState({ groups: [], nextIndex: 0 }, pi, ctx.ui);
-            return;
-        }
 
+        // Both the NO_GENUINE_MARKERS sentinel and an output with no parseable
+        // <pi-task> land here: nothing genuine was found in the scan.
         const tasks = parsePiTasks(formatted);
         if (tasks.length === 0) {
             ctx.ui.notify("No genuine markers (all matches are docs)", "info");
@@ -509,6 +505,6 @@ export default function (pi: ExtensionAPI) {
     pi.registerCommand("inline", {
         description:
             "Process inline PI!:/PI?: markers one file group at a time. Optional positional paths scope a fresh scan; -l/--list, -r/--reset control the batch.",
-        handler: (args, ctx) => handler(args, ctx),
+        handler,
     });
 }

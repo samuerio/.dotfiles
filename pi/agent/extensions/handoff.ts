@@ -14,7 +14,7 @@
 
 import type { AgentMessage } from "@earendil-works/pi-agent-core";
 import { type UserMessage } from "@earendil-works/pi-ai/compat";
-import { resolveWorkerModel, workerComplete } from "./lib/worker.ts";
+import { extractText, resolveWorkerModel, workerComplete } from "./lib/worker.ts";
 import type { ExtensionAPI, SessionEntry } from "@earendil-works/pi-coding-agent";
 import { BorderedLoader, convertToLlm, serializeConversation } from "@earendil-works/pi-coding-agent";
 
@@ -55,27 +55,21 @@ function entryToMessage(entry: SessionEntry): AgentMessage | undefined {
 	return undefined;
 }
 
-function getHandoffMessages(branch: SessionEntry[]): AgentMessage[] {
-	let compactionIndex = -1;
-	for (let i = branch.length - 1; i >= 0; i--) {
-		if (branch[i].type === "compaction") {
-			compactionIndex = i;
-			break;
-		}
-	}
-	if (compactionIndex < 0) {
-		return branch.map(entryToMessage).filter((message) => message !== undefined);
-	}
+function toMessages(entries: SessionEntry[]): AgentMessage[] {
+	return entries.map(entryToMessage).filter((message) => message !== undefined);
+}
 
-	const compaction = branch[compactionIndex];
-	const firstKeptIndex =
-		compaction.type === "compaction" ? branch.findIndex((entry) => entry.id === compaction.firstKeptEntryId) : -1;
-	const compactedBranch = [
-		compaction,
-		...(firstKeptIndex >= 0 ? branch.slice(firstKeptIndex, compactionIndex) : []),
-		...branch.slice(compactionIndex + 1),
-	];
-	return compactedBranch.map(entryToMessage).filter((message) => message !== undefined);
+function getHandoffMessages(branch: SessionEntry[]): AgentMessage[] {
+	for (let i = branch.length - 1; i >= 0; i--) {
+		const entry = branch[i];
+		if (entry.type !== "compaction") continue;
+		// The summary replaces everything before firstKeptEntryId, so the handoff
+		// keeps the summary plus the entries it does not already cover.
+		const firstKeptIndex = branch.findIndex((other) => other.id === entry.firstKeptEntryId);
+		const kept = firstKeptIndex >= 0 ? branch.slice(firstKeptIndex, i) : [];
+		return toMessages([entry, ...kept, ...branch.slice(i + 1)]);
+	}
+	return toMessages(branch);
 }
 
 export default function (pi: ExtensionAPI) {
@@ -118,7 +112,11 @@ export default function (pi: ExtensionAPI) {
 			const currentSessionFile = ctx.sessionManager.getSessionFile();
 
 			// Generate the handoff prompt with loader UI
-			const result = await ctx.ui.custom<string | null>((tui, theme, _kb, done) => {
+			// A provider failure used to resolve the same null an Esc produces, so
+			// the caller could not tell them apart and reported "Cancelled". The
+			// failure rides out through done: once the component mounts, nothing
+			// else can settle this promise.
+			const result = await ctx.ui.custom<string | { error: string } | null>((tui, theme, _kb, done) => {
 				const loader = new BorderedLoader(tui, theme, `Generating handoff prompt...`);
 				loader.onAbort = () => done(null);
 
@@ -160,24 +158,25 @@ export default function (pi: ExtensionAPI) {
 						);
 					}
 
-					return response.content
-						.filter((c): c is { type: "text"; text: string } => c.type === "text")
-						.map((c) => c.text)
-						.join("\n");
+					return extractText(response);
 				};
 
 				doGenerate()
 					.then(done)
-					.catch((err) => {
-						console.error("Handoff generation failed:", err);
-						done(null);
-					});
+					.catch((err) =>
+						done({ error: err instanceof Error ? err.message : String(err) }),
+					);
 
 				return loader;
 			});
 
 			if (result === null) {
 				ctx.ui.notify("Cancelled", "info");
+				return;
+			}
+
+			if (typeof result === "object") {
+				ctx.ui.notify(`Handoff generation failed: ${result.error}`, "error");
 				return;
 			}
 

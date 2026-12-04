@@ -117,7 +117,6 @@ type PlannedFileChange = {
 };
 
 type ParsedPlan = {
-	mode: "rows" | "patch";
 	changes: PlannedFileChange[];
 };
 
@@ -182,9 +181,6 @@ type UnifiedEditCallRenderComponent = Box & {
 };
 
 type UnifiedRenderState = {
-	planKey?: string;
-	preview?: Preview;
-	pending?: boolean;
 	callComponent?: UnifiedEditCallRenderComponent;
 };
 
@@ -347,7 +343,6 @@ interface FuzzyMatchResult {
 	index: number;
 	matchLength: number;
 	usedFuzzyMatch: boolean;
-	contentForReplacement: string;
 }
 
 function stripBom(content: string): { bom: string; text: string } {
@@ -375,29 +370,17 @@ function findMatchIndex(content: string, needle: string, wholeLines: boolean): n
 function fuzzyFindText(content: string, oldText: string, wholeLines: boolean): FuzzyMatchResult {
 	const exactIndex = findMatchIndex(content, oldText, wholeLines);
 	if (exactIndex !== -1) {
-		return {
-			found: true,
-			index: exactIndex,
-			matchLength: oldText.length,
-			usedFuzzyMatch: false,
-			contentForReplacement: content,
-		};
+		return { found: true, index: exactIndex, matchLength: oldText.length, usedFuzzyMatch: false };
 	}
 
 	const fuzzyContent = normalizeForFuzzyMatch(content);
 	const fuzzyOldText = normalizeForFuzzyMatch(oldText);
 	const fuzzyIndex = findMatchIndex(fuzzyContent, fuzzyOldText, wholeLines);
 	if (fuzzyIndex === -1) {
-		return { found: false, index: -1, matchLength: 0, usedFuzzyMatch: false, contentForReplacement: content };
+		return { found: false, index: -1, matchLength: 0, usedFuzzyMatch: false };
 	}
 
-	return {
-		found: true,
-		index: fuzzyIndex,
-		matchLength: fuzzyOldText.length,
-		usedFuzzyMatch: true,
-		contentForReplacement: fuzzyContent,
-	};
+	return { found: true, index: fuzzyIndex, matchLength: fuzzyOldText.length, usedFuzzyMatch: true };
 }
 
 function countNeedleOccurrences(content: string, needle: string, wholeLines: boolean): number {
@@ -471,8 +454,9 @@ function applyEditsToNormalizedContent(
 		}
 	}
 
-	const initialMatches = normalizedEdits.map((edit) => fuzzyFindText(normalizedContent, edit.oldText, wholeLines));
-	const usedFuzzyMatch = initialMatches.some((match) => match.usedFuzzyMatch);
+	const usedFuzzyMatch = normalizedEdits.some(
+		(edit) => fuzzyFindText(normalizedContent, edit.oldText, wholeLines).usedFuzzyMatch,
+	);
 	const replacementBaseContent = usedFuzzyMatch ? normalizeForFuzzyMatch(normalizedContent) : normalizedContent;
 
 	const matchedEdits: MatchedEdit[] = [];
@@ -523,6 +507,16 @@ function applyEditsToNormalizedContent(
 // Row script parsing and application
 // ============================================================================
 
+const OP_LABELS: Record<RawRowOperation["kind"], string> = {
+	insertBefore: "@INS.PRE",
+	insertAfter: "@INS.POST",
+	insertBeforeAnchor: "@INS.BEFORE",
+	insertAfterAnchor: "@INS.AFTER",
+	append: "@APPEND",
+	delete: "@DEL",
+	replace: "@REPLACE",
+};
+
 function normalizePath(path: string): string {
 	const trimmed = path.trim();
 	if (!trimmed) throw new Error("File path cannot be empty.");
@@ -534,9 +528,13 @@ function resolveToCwd(cwd: string, path: string): string {
 	return isAbsolute(normalized) ? resolvePath(normalized) : resolvePath(cwd, normalized);
 }
 
+async function readNormalized(absolutePath: string): Promise<string> {
+	return normalizeToLF(stripBom(await readFile(absolutePath, "utf-8")).text);
+}
+
 async function readExistingNormalized(path: string, absolutePath: string): Promise<string> {
 	try {
-		return normalizeToLF(stripBom(await readFile(absolutePath, "utf-8")).text);
+		return await readNormalized(absolutePath);
 	} catch (err: any) {
 		const code = err && typeof err === "object" && "code" in err ? ` (${err.code})` : "";
 		throw new Error(`Could not read ${path}${code}.`);
@@ -545,7 +543,7 @@ async function readExistingNormalized(path: string, absolutePath: string): Promi
 
 async function maybeReadNormalized(absolutePath: string): Promise<string | null> {
 	try {
-		return normalizeToLF(stripBom(await readFile(absolutePath, "utf-8")).text);
+		return await readNormalized(absolutePath);
 	} catch (err: any) {
 		if (err?.code === "ENOENT") return null;
 		throw err;
@@ -576,9 +574,7 @@ function parseRowScript(text: string): RawFileScript[] {
 			throw new Error(`${currentOp.kind} in ${currentFile.path} has no + rows.`);
 		}
 		if ("groups" in currentOp && currentOp.groups.length === 0) {
-			const opName =
-				currentOp.kind === "replace" ? "@REPLACE" : currentOp.kind === "insertBeforeAnchor" ? "@INS.BEFORE" : "@INS.AFTER";
-			throw new Error(`${opName} in ${currentFile.path} has no + or - rows.`);
+			throw new Error(`${OP_LABELS[currentOp.kind]} in ${currentFile.path} has no + or - rows.`);
 		}
 		currentFile.ops.push(currentOp);
 		currentOp = undefined;
@@ -796,7 +792,7 @@ function applyAnchorInsertOperation(
 	path: string,
 	op: Extract<RawRowOperation, { kind: "insertBeforeAnchor" | "insertAfterAnchor" }>,
 ): string {
-	const opName = op.kind === "insertBeforeAnchor" ? "@INS.BEFORE" : "@INS.AFTER";
+	const opName = OP_LABELS[op.kind];
 	const groups = op.groups.filter(
 		(group): group is RowGroup & { marker: "+" | "-" } =>
 			(group.marker === "+" || group.marker === "-") && group.lines.length > 0,
@@ -821,8 +817,7 @@ function applyRowOperations(path: string, content: string, ops: RawRowOperation[
 			case "insertAfter": {
 				const index = op.kind === "insertBefore" ? op.line - 1 : op.line;
 				if (index < 0 || index > doc.lines.length) {
-					const opName = op.kind === "insertBefore" ? "@INS.PRE" : "@INS.POST";
-					throw new Error(`${opName} ${op.line} is outside ${path}; file has ${doc.lines.length} line(s).`);
+					throw new Error(`${OP_LABELS[op.kind]} ${op.line} is outside ${path}; file has ${doc.lines.length} line(s).`);
 				}
 				doc.lines.splice(index, 0, ...op.rows);
 				if (index + op.rows.length === doc.lines.length) doc.finalNewline = true;
@@ -906,7 +901,7 @@ async function buildRowPlan(text: string, cwd: string): Promise<ParsedPlan> {
 		snapshot.current = applyRowOperations(script.path, snapshot.current, script.ops);
 	}
 
-	return { mode: "rows", changes: store.collectChanges("The row edit script produced no changes.") };
+	return { changes: store.collectChanges("The row edit script produced no changes.") };
 }
 
 // ============================================================================
@@ -1077,7 +1072,10 @@ function deriveUpdatedContent(filePath: string, currentContent: string, chunks: 
 			lineIndex = ctxIndex + 1;
 		}
 		if (chunk.oldLines.length === 0) {
-			replacements.push([originalLines.length, 0, [...chunk.newLines]]);
+			// An anchored insert belongs right after the anchor it matched;
+			// falling back to the end of the file silently misplaced it.
+			const at = chunk.changeContext !== undefined ? lineIndex : originalLines.length;
+			replacements.push([at, 0, [...chunk.newLines]]);
 			continue;
 		}
 		let pattern = chunk.oldLines;
@@ -1121,7 +1119,7 @@ async function buildPatchPlan(text: string, cwd: string): Promise<ParsedPlan> {
 		snapshot.current = deriveUpdatedContent(op.path, snapshot.current, op.chunks);
 	}
 
-	return { mode: "patch", changes: store.collectChanges("The patch produced no changes.") };
+	return { changes: store.collectChanges("The patch produced no changes.") };
 }
 
 async function buildPlan(text: string, cwd: string): Promise<ParsedPlan> {
@@ -1255,11 +1253,17 @@ function combineDetails(files: UnifiedEditDetails["files"]): UnifiedEditDetails 
 	return { diff, patch, firstChangedLine, files };
 }
 
+const FILE_KIND_VERBS: Record<PlannedFileChange["kind"], string> = {
+	add: "Added",
+	delete: "Deleted",
+	update: "Edited",
+	write: "Edited",
+};
+
 function formatSummary(details: UnifiedEditDetails): string {
 	if (details.files.length === 1) {
 		const file = details.files[0];
-		const verb = file.kind === "add" ? "Added" : file.kind === "delete" ? "Deleted" : "Edited";
-		return `${verb} ${file.path}.`;
+		return `${FILE_KIND_VERBS[file.kind]} ${file.path}.`;
 	}
 	return `Applied unified edit to ${details.files.length} file(s).\n${details.files
 		.map((file, index) => `${index + 1}. ${file.kind} ${file.path}`)
@@ -1281,17 +1285,9 @@ function previewForPlan(plan: ParsedPlan): Preview {
 	return { diff: details.diff, files: uniquePaths(plan.changes.map((change) => change.path)), firstChangedLine: details.firstChangedLine };
 }
 
-function str(value: unknown): string | null {
-	if (typeof value === "string") return value;
-	if (value == null) return "";
-	return null;
-}
-
-function shortenPath(path: unknown): string {
-	if (typeof path !== "string") return "";
+function shortenPath(path: string): string {
 	const home = homedir();
-	if (path.startsWith(home)) return `~${path.slice(home.length)}`;
-	return path;
+	return path.startsWith(home) ? `~${path.slice(home.length)}` : path;
 }
 
 function linkPath(styledText: string, rawPath: string, cwd: string): string {
@@ -1299,15 +1295,17 @@ function linkPath(styledText: string, rawPath: string, cwd: string): string {
 	return hyperlink(styledText, pathToFileURL(resolveToCwd(cwd, rawPath)).href);
 }
 
-function renderToolPath(rawPath: string | null, theme: any, cwd: string, options?: { emptyFallback?: string }): string {
-	if (rawPath === null) return theme.fg("error", "[invalid arg]");
-	const value = rawPath || options?.emptyFallback;
-	if (!value) return theme.fg("toolOutput", "...");
-	return linkPath(theme.fg("accent", shortenPath(value)), value, cwd);
+function renderToolPath(rawPath: string, theme: any, cwd: string): string {
+	if (!rawPath) return theme.fg("toolOutput", "...");
+	return linkPath(theme.fg("accent", shortenPath(rawPath)), rawPath, cwd);
 }
 
 function uniquePaths(paths: string[]): string[] {
 	return Array.from(new Set(paths));
+}
+
+function nonEmpty(paths: string[]): string[] | undefined {
+	return paths.length > 0 ? paths : undefined;
 }
 
 function uniquePathsForCwd(paths: string[], cwd: string): string[] {
@@ -1366,22 +1364,21 @@ function extractPatchHeaderPaths(text: string): string[] {
 function getRenderablePaths(text: string | undefined): string[] | undefined {
 	if (!text) return undefined;
 	const patchLike = isPatchLikePayload(text);
-	const fallback = patchLike ? extractPatchHeaderPaths(text) : extractRowHeaderPaths(text);
+	const fallback = nonEmpty(patchLike ? extractPatchHeaderPaths(text) : extractRowHeaderPaths(text));
 	try {
 		const paths = patchLike
 			? parsePatch(isPatchPayload(text) ? text : patchTextForPreview(text)).map((op) => op.path)
 			: parseRowScript(text).map((script) => script.path);
-		const unique = uniquePaths(paths);
-		return unique.length > 0 ? unique : fallback.length > 0 ? fallback : undefined;
+		return nonEmpty(uniquePaths(paths)) ?? fallback;
 	} catch {
-		return fallback.length > 0 ? fallback : undefined;
+		return fallback;
 	}
 }
 
 function renderUnifiedPathLabel(paths: string[] | undefined, theme: any, cwd: string): string {
 	const unique = paths ? uniquePathsForCwd(paths, cwd) : undefined;
 	if (!unique || unique.length === 0) return renderToolPath("", theme, cwd);
-	if (unique.length === 1) return renderToolPath(str(unique[0]), theme, cwd);
+	if (unique.length === 1) return renderToolPath(unique[0], theme, cwd);
 	return theme.fg("accent", `${unique.length} files`);
 }
 
@@ -1391,16 +1388,24 @@ function formatUnifiedEditCall(text: string | undefined, preview: Preview | unde
 	return `${title} ${renderUnifiedPathLabel(paths, theme, cwd)}`;
 }
 
+function resetUnifiedEditPreview(
+	component: UnifiedEditCallRenderComponent,
+	argsKey: string | undefined,
+	settledError = false,
+): void {
+	component.preview = undefined;
+	component.previewArgsKey = argsKey;
+	component.previewBuiltFromCompleteArgs = false;
+	component.previewPending = false;
+	component.previewPendingArgsKey = undefined;
+	component.previewSuppressedArgsKey = undefined;
+	component.settledError = settledError;
+}
+
 function createUnifiedEditCallRenderComponent(): UnifiedEditCallRenderComponent {
-	return Object.assign(new Box(1, 1, (text: string) => text), {
-		preview: undefined as Preview | undefined,
-		previewArgsKey: undefined as string | undefined,
-		previewBuiltFromCompleteArgs: false,
-		previewPending: false,
-		previewPendingArgsKey: undefined as string | undefined,
-		previewSuppressedArgsKey: undefined as string | undefined,
-		settledError: false,
-	});
+	const component = new Box(1, 1, (text: string) => text) as UnifiedEditCallRenderComponent;
+	resetUnifiedEditPreview(component, undefined);
+	return component;
 }
 
 function getUnifiedEditCallRenderComponent(
@@ -1431,6 +1436,16 @@ function getUnifiedEditHeaderBg(
 	return (text: string) => theme.bg("toolPendingBg", text);
 }
 
+function previewsEqual(a: Preview, b: Preview): boolean {
+	if ("error" in a && "error" in b) return a.error === b.error;
+	if ("error" in a || "error" in b) return false;
+	return (
+		a.diff === b.diff &&
+		a.firstChangedLine === b.firstChangedLine &&
+		a.files.join("\0") === b.files.join("\0")
+	);
+}
+
 function setUnifiedEditPreview(
 	component: UnifiedEditCallRenderComponent,
 	preview: Preview,
@@ -1438,16 +1453,7 @@ function setUnifiedEditPreview(
 	argsComplete = true,
 ): boolean {
 	const current = component.preview;
-	const changed =
-		current === undefined ||
-		("error" in current && "error" in preview
-			? current.error !== preview.error
-			: "error" in current !== "error" in preview) ||
-		(!("error" in current) &&
-			!("error" in preview) &&
-			(current.diff !== preview.diff ||
-				current.firstChangedLine !== preview.firstChangedLine ||
-				current.files.join("\0") !== preview.files.join("\0")));
+	const changed = current === undefined || !previewsEqual(current, preview);
 	component.preview = preview;
 	component.previewArgsKey = argsKey;
 	component.previewBuiltFromCompleteArgs = argsComplete;
@@ -1472,23 +1478,27 @@ function requestUnifiedEditPreview(
 	component.previewPending = true;
 	component.previewPendingArgsKey = argsKey;
 	const requestKey = argsKey;
-	void buildPreviewPlan(text, cwd, argsComplete)
-		.then((plan): Preview => previewForPlan(plan))
-		.catch((err): Preview | undefined => {
-			if (!argsComplete) return undefined;
-			return { error: err instanceof Error ? err.message : String(err) };
-		})
-		.then((preview) => {
-			if (component.previewArgsKey !== requestKey) return;
-			component.previewPending = false;
-			component.previewPendingArgsKey = undefined;
-			if (preview) {
-				setUnifiedEditPreview(component, preview, requestKey, argsComplete);
-			} else {
-				component.previewSuppressedArgsKey = requestKey;
-			}
-			invalidate();
-		});
+	void (async () => {
+		let preview: Preview | undefined;
+		try {
+			preview = previewForPlan(await buildPreviewPlan(text, cwd, argsComplete));
+		} catch (err) {
+			// Partial args are expected to fail while the script is still streaming.
+			if (argsComplete) preview = { error: err instanceof Error ? err.message : String(err) };
+		}
+		if (component.previewArgsKey !== requestKey) return;
+		component.previewPending = false;
+		component.previewPendingArgsKey = undefined;
+		if (preview) setUnifiedEditPreview(component, preview, requestKey, argsComplete);
+		else component.previewSuppressedArgsKey = requestKey;
+		invalidate();
+	})();
+}
+
+function getUnifiedEditArgs(args: unknown, cwd: string): { text?: string; key?: string } {
+	const prepared = prepareUnifiedArguments(args);
+	if (!prepared || typeof prepared.text !== "string") return {};
+	return { text: prepared.text, key: `${cwd}\0${prepared.text}` };
 }
 
 function buildUnifiedEditCallComponent(
@@ -1554,18 +1564,8 @@ export default function unifiedEditExtension(pi: ExtensionAPI) {
 
 		renderCall(args, theme, context: RenderContext<UnifiedRenderState>) {
 			const component = getUnifiedEditCallRenderComponent(context.state, context.lastComponent);
-			const prepared = prepareUnifiedArguments(args);
-			const text = prepared && typeof prepared.text === "string" ? prepared.text : undefined;
-			const key = text === undefined ? undefined : `${context.cwd}\0${text}`;
-			if (component.previewArgsKey !== key) {
-				component.preview = undefined;
-				component.previewArgsKey = key;
-				component.previewBuiltFromCompleteArgs = false;
-				component.previewPending = false;
-				component.previewPendingArgsKey = undefined;
-				component.previewSuppressedArgsKey = undefined;
-				component.settledError = false;
-			}
+			const { text, key } = getUnifiedEditArgs(args, context.cwd);
+			if (component.previewArgsKey !== key) resetUnifiedEditPreview(component, key);
 
 			requestUnifiedEditPreview(component, text, key, context.cwd, context.argsComplete, () => context.invalidate());
 
@@ -1575,23 +1575,20 @@ export default function unifiedEditExtension(pi: ExtensionAPI) {
 		renderResult(result, _options, theme, context: RenderContext<UnifiedRenderState>) {
 			const typed = result as { content: ToolContent; details?: UnifiedEditDetails };
 			const component = context.state.callComponent;
-			const prepared = prepareUnifiedArguments(context.args);
-			const text = prepared && typeof prepared.text === "string" ? prepared.text : undefined;
-			const key = text === undefined ? undefined : `${context.cwd}\0${text}`;
+			const { text, key } = getUnifiedEditArgs(context.args, context.cwd);
 			let changed = false;
 
 			if (component) {
 				if (!context.isError && typed.details?.diff) {
-					changed =
-						setUnifiedEditPreview(
-							component,
-							{
-								diff: typed.details.diff,
-								files: uniquePaths(typed.details.files.map((file) => file.path)),
-								firstChangedLine: typed.details.firstChangedLine,
-							},
-							key,
-						) || changed;
+					changed = setUnifiedEditPreview(
+						component,
+						{
+							diff: typed.details.diff,
+							files: uniquePaths(typed.details.files.map((file) => file.path)),
+							firstChangedLine: typed.details.firstChangedLine,
+						},
+						key,
+					);
 				}
 				if (component.settledError !== context.isError) {
 					component.settledError = context.isError;

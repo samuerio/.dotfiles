@@ -23,6 +23,8 @@
  * Project-specific review guidelines:
  * - If a REVIEW_GUIDELINES.md file exists in the same directory as .pi,
  *   its contents are appended to the review prompt.
+ * - A guidelines file that exists but cannot be read is reported as a warning
+ *   (TUI notice plus a note in the prompt) instead of being ignored.
  *
  * Note: PR review requires a clean working tree (no uncommitted changes to tracked files).
  *
@@ -56,10 +58,10 @@ import {
 // State to track fresh session review (where we branched from).
 // Module-level state means only one review can be active at a time.
 // This is intentional - the UI and /end-review command assume a single active review.
-let reviewOriginId: string | undefined = undefined;
+let reviewOriginId: string | undefined;
 let endReviewInProgress = false;
 let reviewLoopFixingEnabled = false;
-let reviewCustomInstructions: string | undefined = undefined;
+let reviewCustomInstructions: string | undefined;
 let reviewLoopInProgress = false;
 
 const REVIEW_STATE_TYPE = "review-session";
@@ -79,6 +81,12 @@ type ReviewSettingsState = {
     customInstructions?: string;
 };
 
+/** Persisted settings resolved to the values the extension actually uses. */
+type ResolvedReviewSettings = {
+    loopFixingEnabled: boolean;
+    customInstructions?: string;
+};
+
 function setReviewWidget(ctx: ExtensionContext, active: boolean) {
     if (!ctx.hasUI) return;
     if (!active) {
@@ -87,11 +95,13 @@ function setReviewWidget(ctx: ExtensionContext, active: boolean) {
     }
 
     ctx.ui.setWidget("review", (_tui, theme) => {
-        const message = reviewLoopInProgress
-            ? "Review session active (loop fixing running)"
-            : reviewLoopFixingEnabled
-              ? "Review session active (loop fixing enabled), return with /end-review"
-              : "Review session active, return with /end-review";
+        let message = "Review session active, return with /end-review";
+        if (reviewLoopInProgress) {
+            message = "Review session active (loop fixing running)";
+        } else if (reviewLoopFixingEnabled) {
+            message =
+                "Review session active (loop fixing enabled), return with /end-review";
+        }
         const text = new Text(theme.fg("warning", message), 0, 0);
         return {
             render(width: number) {
@@ -128,7 +138,7 @@ function applyReviewState(ctx: ExtensionContext) {
     setReviewWidget(ctx, false);
 }
 
-function getReviewSettings(ctx: ExtensionContext): ReviewSettingsState {
+function getReviewSettings(ctx: ExtensionContext): ResolvedReviewSettings {
     let state: ReviewSettingsState | undefined;
     for (const entry of ctx.sessionManager.getEntries()) {
         if (
@@ -146,9 +156,9 @@ function getReviewSettings(ctx: ExtensionContext): ReviewSettingsState {
 }
 
 function applyReviewSettings(ctx: ExtensionContext) {
-    const state = getReviewSettings(ctx);
-    reviewLoopFixingEnabled = state.loopFixingEnabled === true;
-    reviewCustomInstructions = state.customInstructions?.trim() || undefined;
+    const settings = getReviewSettings(ctx);
+    reviewLoopFixingEnabled = settings.loopFixingEnabled;
+    reviewCustomInstructions = settings.customInstructions;
 }
 
 function parseMarkdownHeading(
@@ -164,6 +174,11 @@ function parseMarkdownHeading(
         level: headingMatch[1].length,
         title: rawTitle,
     };
+}
+
+/** Strip markdown emphasis/code markers so heading text can be matched. */
+function normalizeHeadingTitle(title: string): string {
+    return title.replace(/[*_`]/g, "").trim();
 }
 
 function getFindingsSectionBounds(
@@ -195,7 +210,7 @@ function getFindingsSectionBounds(
         const line = lines[i];
         const heading = parseMarkdownHeading(line);
         if (heading) {
-            const normalizedTitle = heading.title.replace(/[*_`]/g, "").trim();
+            const normalizedTitle = normalizeHeadingTitle(heading.title);
             if (
                 /^(review scope|verdict|overall verdict|fix queue|constraints(?:\s*&\s*preferences)?)\b:?/i.test(
                     normalizedTitle,
@@ -299,8 +314,12 @@ function hasNeedsAttentionVerdict(messageText: string): boolean {
     const lines = messageText.split(/\r?\n/);
 
     for (const line of lines) {
+        // The class must be spelled `[-*+]`: with the dash between `*` and `+`
+        // it is a range operator, so a dash bullet never matches and
+        // "- Verdict: needs attention" gets dropped. The optional bold markers
+        // cover `**Verdict:**` and `**Verdict**:`, which the plain form missed.
         const inlineMatch = line.match(
-            /^\s*(?:[*-+]\s*)?(?:overall\s+)?verdict\s*:\s*(.+)$/i,
+            /^\s*(?:[-*+]\s*)?(?:\*\*|__)?(?:overall\s+)?verdict(?:\*\*|__)?\s*:\s*(?:\*\*|__)?\s*(.+)$/i,
         );
         if (inlineMatch && isNeedsAttentionVerdictValue(inlineMatch[1])) {
             return true;
@@ -313,9 +332,7 @@ function hasNeedsAttentionVerdict(messageText: string): boolean {
 
         let verdictLevel: number | null = null;
         if (heading) {
-            const normalizedHeading = heading.title
-                .replace(/[*_`]/g, "")
-                .trim();
+            const normalizedHeading = normalizeHeadingTitle(heading.title);
             if (!/^(?:overall\s+)?verdict\b/i.test(normalizedHeading)) {
                 continue;
             }
@@ -328,9 +345,9 @@ function hasNeedsAttentionVerdict(messageText: string): boolean {
             const verdictLine = lines[j];
             const nextHeading = parseMarkdownHeading(verdictLine);
             if (nextHeading) {
-                const normalizedNextHeading = nextHeading.title
-                    .replace(/[*_`]/g, "")
-                    .trim();
+                const normalizedNextHeading = normalizeHeadingTitle(
+                    nextHeading.title,
+                );
                 if (
                     verdictLevel === null ||
                     nextHeading.level <= verdictLevel
@@ -392,6 +409,8 @@ function hasBlockingReviewFindings(messageText: string): boolean {
         }
     }
 
+    // A review that tagged anything only blocks through P0-P2; only an
+    // untagged report falls back to its verdict.
     if (foundTaggedFinding) {
         return false;
     }
@@ -426,6 +445,12 @@ const PULL_REQUEST_PROMPT_FALLBACK =
 
 const FOLDER_REVIEW_PROMPT =
     "Review the code in the following paths: {paths}. This is a snapshot review (not a diff). Read the files directly in these paths and provide prioritized, actionable findings.";
+
+// The reviewer must do the review itself: the reviewer_spawn tool and the
+// review skill both advertise this exact task, and a delegated report breaks
+// loop fixing, which only reads the last assistant message.
+const SELF_REVIEW_INSTRUCTIONS =
+    "Perform this review yourself in this session; do not delegate it to a subagent.";
 
 // The detailed review rubric (adapted from Codex's review_prompt.md)
 const REVIEW_RUBRIC = `# Review Guidelines
@@ -532,15 +557,25 @@ Provide your findings in a clear, structured format:
 
 Output all findings the author would fix if they knew about them. If there are no qualifying findings, explicitly state the code looks good. Don't stop at the first finding - list every qualifying issue. Then append the required non-blocking callouts section.`;
 
-async function loadProjectReviewGuidelines(
+/** Nearest-ancestor project review guidelines, or why they are unavailable. */
+export type ProjectReviewGuidelines =
+    | { kind: "text"; text: string }
+    | { kind: "none" }
+    | { kind: "unreadable"; warning: string };
+
+export async function loadProjectReviewGuidelines(
     cwd: string,
-): Promise<string | null> {
+): Promise<ProjectReviewGuidelines> {
     let currentDir = path.resolve(cwd);
 
     while (true) {
         const piDir = path.join(currentDir, ".pi");
         const guidelinesPath = path.join(currentDir, "REVIEW_GUIDELINES.md");
 
+        // A directory that cannot be stat'ed cannot be shown to be a project
+        // root, so the walk stops quietly instead of guessing: ENOENT is the
+        // ordinary "keep walking" case, and an unreadable ancestor cannot be
+        // probed for guidelines anyway.
         const piStats = await fs.stat(piDir).catch(() => null);
         if (piStats?.isDirectory()) {
             const guidelineStats = await fs
@@ -550,17 +585,28 @@ async function loadProjectReviewGuidelines(
                 try {
                     const content = await fs.readFile(guidelinesPath, "utf8");
                     const trimmed = content.trim();
-                    return trimmed ? trimmed : null;
-                } catch {
-                    return null;
+                    return trimmed
+                        ? { kind: "text", text: trimmed }
+                        : { kind: "none" };
+                } catch (error) {
+                    // A declared guidelines file that cannot be read is not the
+                    // same as no file: the review would silently skip the
+                    // project's rules, so report the failure instead of a clean
+                    // absence.
+                    const code =
+                        (error as NodeJS.ErrnoException).code ?? "unknown";
+                    return {
+                        kind: "unreadable",
+                        warning: `Found ${guidelinesPath} but could not read it (${code}). Running the review without this project's guidelines.`,
+                    };
                 }
             }
-            return null;
+            return { kind: "none" };
         }
 
         const parentDir = path.dirname(currentDir);
         if (parentDir === currentDir) {
-            return null;
+            return { kind: "none" };
         }
         currentDir = parentDir;
     }
@@ -596,24 +642,18 @@ async function buildReviewPrompt(
  * instructions + extra instruction + project guidelines). Used by the
  * interactive review path (executeReview).
  */
-async function buildFullReviewPrompt(
+export async function buildFullReviewPrompt(
     pi: ExtensionAPI,
     cwd: string,
     target: ReviewTarget,
     options?: { includeLocalChanges?: boolean; extraInstruction?: string },
-): Promise<string> {
+): Promise<{ prompt: string; guidelinesWarning?: string }> {
     const [prompt, projectGuidelines] = await Promise.all([
         buildReviewPrompt(pi, target, {
             includeLocalChanges: options?.includeLocalChanges === true,
         }),
         loadProjectReviewGuidelines(cwd),
     ]);
-
-    // The reviewer must do the review itself: the reviewer_spawn tool and the
-    // review skill both advertise this exact task, and a delegated report
-    // breaks loop fixing, which only reads the last assistant message.
-    const SELF_REVIEW_INSTRUCTIONS =
-        "Perform this review yourself in this session; do not delegate it to a subagent.";
 
     // Combine the review rubric with the specific prompt
     let fullPrompt = `${SELF_REVIEW_INSTRUCTIONS}\n\n${REVIEW_RUBRIC}\n\n---\n\nPlease perform a code review with the following focus:\n\n${prompt}`;
@@ -626,11 +666,22 @@ async function buildFullReviewPrompt(
         fullPrompt += `\n\nAdditional user-provided review instruction:\n\n${options.extraInstruction.trim()}`;
     }
 
-    if (projectGuidelines) {
-        fullPrompt += `\n\nThis project has additional instructions for code reviews:\n\n${projectGuidelines}`;
+    if (projectGuidelines.kind === "text") {
+        fullPrompt += `\n\nThis project has additional instructions for code reviews:\n\n${projectGuidelines.text}`;
+    } else if (projectGuidelines.kind === "unreadable") {
+        // The reviewing model is the only party that can hedge its verdict, so
+        // tell it as well; the caller's TUI notice scrolls away as soon as the
+        // review turn starts streaming.
+        fullPrompt += `\n\nNote: ${projectGuidelines.warning} Mention this in your review output.`;
     }
 
-    return fullPrompt;
+    return {
+        prompt: fullPrompt,
+        guidelinesWarning:
+            projectGuidelines.kind === "unreadable"
+                ? projectGuidelines.warning
+                : undefined,
+    };
 }
 
 type AssistantSnapshot = {
@@ -711,7 +762,42 @@ async function waitForLoopTurnToStart(
     return false;
 }
 
+type LoopStopNotice = {
+    severity: "warning" | "error";
+    message: string;
+};
+
+/**
+ * Turn an abnormal stop reason from a looped pass into the notice to show.
+ * `passLabel` names the pass in the message ("review" or "fix pass").
+ */
+function describeLoopStop(
+    stopReason: string | undefined,
+    passLabel: string,
+): LoopStopNotice | null {
+    switch (stopReason) {
+        case "aborted":
+            return {
+                severity: "warning",
+                message: `Loop fixing stopped: ${passLabel} was aborted.`,
+            };
+        case "error":
+            return {
+                severity: "error",
+                message: `Loop fixing stopped: ${passLabel} failed with an error.`,
+            };
+        case "length":
+            return {
+                severity: "warning",
+                message: `Loop fixing stopped: ${passLabel} output was truncated (stopReason=length).`,
+            };
+        default:
+            return null;
+    }
+}
+
 const TOGGLE_LOOP_FIXING_VALUE = "toggleLoopFixing" as const;
+
 export default function reviewExtension(pi: ExtensionAPI) {
     function persistReviewSettings() {
         pi.appendEntry(REVIEW_SETTINGS_TYPE, {
@@ -867,10 +953,12 @@ export default function reviewExtension(pi: ExtensionAPI) {
             });
         }
 
-        const fullPrompt = await buildFullReviewPrompt(pi, ctx.cwd, target, {
-            includeLocalChanges: options?.includeLocalChanges,
-            extraInstruction: options?.extraInstruction,
-        });
+        const { prompt: fullPrompt, guidelinesWarning } =
+            await buildFullReviewPrompt(pi, ctx.cwd, target, {
+                includeLocalChanges: options?.includeLocalChanges,
+                extraInstruction: options?.extraInstruction,
+            });
+        if (guidelinesWarning) ctx.ui.notify(guidelinesWarning, "warning");
         const hint = getUserFacingHint(target);
 
         const modeHint = useFreshSession ? " (fresh session)" : "";
@@ -882,11 +970,7 @@ export default function reviewExtension(pi: ExtensionAPI) {
     }
 
     function isLoopCompatibleTarget(target: ReviewTarget): boolean {
-        if (target.type !== "commit") {
-            return true;
-        }
-
-        return false;
+        return target.type !== "commit";
     }
 
     async function runLoopFixingReview(
@@ -948,27 +1032,12 @@ export default function reviewExtension(pi: ExtensionAPI) {
                     return;
                 }
 
-                if (reviewSnapshot.stopReason === "aborted") {
-                    ctx.ui.notify(
-                        "Loop fixing stopped: review was aborted.",
-                        "warning",
-                    );
-                    return;
-                }
-
-                if (reviewSnapshot.stopReason === "error") {
-                    ctx.ui.notify(
-                        "Loop fixing stopped: review failed with an error.",
-                        "error",
-                    );
-                    return;
-                }
-
-                if (reviewSnapshot.stopReason === "length") {
-                    ctx.ui.notify(
-                        "Loop fixing stopped: review output was truncated (stopReason=length).",
-                        "warning",
-                    );
+                const reviewStop = describeLoopStop(
+                    reviewSnapshot.stopReason,
+                    "review",
+                );
+                if (reviewStop) {
+                    ctx.ui.notify(reviewStop.message, reviewStop.severity);
                     return;
                 }
 
@@ -1033,25 +1102,13 @@ export default function reviewExtension(pi: ExtensionAPI) {
                     );
                     return;
                 }
-                if (fixSnapshot.stopReason === "aborted") {
-                    ctx.ui.notify(
-                        "Loop fixing stopped: fix pass was aborted.",
-                        "warning",
-                    );
-                    return;
-                }
-                if (fixSnapshot.stopReason === "error") {
-                    ctx.ui.notify(
-                        "Loop fixing stopped: fix pass failed with an error.",
-                        "error",
-                    );
-                    return;
-                }
-                if (fixSnapshot.stopReason === "length") {
-                    ctx.ui.notify(
-                        "Loop fixing stopped: fix pass output was truncated (stopReason=length).",
-                        "warning",
-                    );
+
+                const fixStop = describeLoopStop(
+                    fixSnapshot.stopReason,
+                    "fix pass",
+                );
+                if (fixStop) {
+                    ctx.ui.notify(fixStop.message, fixStop.severity);
                     return;
                 }
             }
@@ -1105,7 +1162,7 @@ export default function reviewExtension(pi: ExtensionAPI) {
             }
 
             let target: ReviewTarget | null = resolved.target;
-            let fromSelector = resolved.fromSelector;
+            const fromSelector = resolved.fromSelector;
             const extraInstruction = resolved.extraInstruction;
 
             while (true) {
@@ -1242,6 +1299,8 @@ Instructions:
         showSummaryLoader?: boolean;
         notifySuccess?: boolean;
     };
+    /** `null` means the user aborted the loader. */
+    type SummaryNavigationResult = { cancelled: boolean; error?: string } | null;
 
     function getActiveReviewOrigin(ctx: ExtensionContext): string | undefined {
         if (reviewOriginId) {
@@ -1276,9 +1335,15 @@ Instructions:
         ctx: ExtensionCommandContext,
         originId: string,
         showLoader: boolean,
-    ): Promise<{ cancelled: boolean; error?: string } | null> {
+    ): Promise<SummaryNavigationResult> {
+        const summarizeOptions = {
+            summarize: true,
+            customInstructions: REVIEW_SUMMARY_PROMPT,
+            replaceInstructions: true,
+        };
+
         if (showLoader && ctx.hasUI) {
-            return ctx.ui.custom<{ cancelled: boolean; error?: string } | null>(
+            return ctx.ui.custom<SummaryNavigationResult>(
                 (tui, theme, _kb, done) => {
                     const loader = new BorderedLoader(
                         tui,
@@ -1287,11 +1352,7 @@ Instructions:
                     );
                     loader.onAbort = () => done(null);
 
-                    ctx.navigateTree(originId, {
-                        summarize: true,
-                        customInstructions: REVIEW_SUMMARY_PROMPT,
-                        replaceInstructions: true,
-                    })
+                    ctx.navigateTree(originId, summarizeOptions)
                         .then(done)
                         .catch((err) =>
                             done({
@@ -1309,11 +1370,7 @@ Instructions:
         }
 
         try {
-            return await ctx.navigateTree(originId, {
-                summarize: true,
-                customInstructions: REVIEW_SUMMARY_PROMPT,
-                replaceInstructions: true,
-            });
+            return await ctx.navigateTree(originId, summarizeOptions);
         } catch (error) {
             return {
                 cancelled: false,
@@ -1461,12 +1518,12 @@ Instructions:
                 return;
             }
 
-            const action: EndReviewAction =
-                choice === "Return and fix findings"
-                    ? "returnAndFix"
-                    : choice === "Return and summarize"
-                      ? "returnAndSummarize"
-                      : "returnOnly";
+            let action: EndReviewAction = "returnOnly";
+            if (choice === "Return and fix findings") {
+                action = "returnAndFix";
+            } else if (choice === "Return and summarize") {
+                action = "returnAndSummarize";
+            }
 
             await executeEndReviewAction(ctx, action, {
                 showSummaryLoader: true,

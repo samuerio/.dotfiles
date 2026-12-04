@@ -127,7 +127,19 @@ json_escape() {
   local s="$1"
   s=${s//\\/\\\\}
   s=${s//\"/\\\"}
+  # C0 bytes are illegal inside a JSON string, and a leftover file name may
+  # contain any byte the filesystem allows. Backslash first: the escapes added
+  # below must not be escaped a second time.
+  s=${s//$'\n'/\\n}
+  s=${s//$'\r'/\\r}
+  s=${s//$'\t'/\\t}
   printf '%s' "$s"
+}
+
+# Uncommitted changes in a worktree; an unreadable worktree counts as clean.
+worktree_is_dirty() {
+  local path="$1"
+  [ -n "$(git -C "$path" status --porcelain 2>/dev/null || true)" ]
 }
 
 print_worktree_json() {
@@ -144,7 +156,7 @@ print_worktree_json() {
     fi
 
     dirty="false"
-    if [ -n "$(git -C "${WORKTREE_PATHS[$i]}" status --porcelain 2>/dev/null || true)" ]; then
+    if worktree_is_dirty "${WORKTREE_PATHS[$i]}"; then
       dirty="true"
     fi
 
@@ -215,7 +227,7 @@ print_worktree_list() {
     fi
 
     dirty="no"
-    if [ -n "$(git -C "${WORKTREE_PATHS[$i]}" status --porcelain 2>/dev/null || true)" ]; then
+    if worktree_is_dirty "${WORKTREE_PATHS[$i]}"; then
       dirty="yes"
     fi
 
@@ -266,7 +278,7 @@ worktree_path_registered() {
 if [ "$command" = "root-path" ]; then
   printf '%s\n' "$repo_main"
   exit 0
- fi
+fi
 
 if [ "$command" = "list" ]; then
   if [ "$json_output" = true ]; then
@@ -330,25 +342,29 @@ if [ "$command" = "clean" ]; then
 
   leftover_count="${#leftovers[@]}"
   max_items=200
+  print_count="$leftover_count"
+  if [ "$print_count" -gt "$max_items" ]; then
+    print_count="$max_items"
+  fi
+
+  # Both outputs list the same (truncated) set of relative paths.
+  rel_leftovers=()
+  i=0
+  while [ "$i" -lt "$print_count" ]; do
+    path="${leftovers[$i]}"
+    rel_leftovers+=("${path#$worktree_path/}")
+    i=$((i + 1))
+  done
 
   if [ "$json_output" = true ]; then
     printf '{"success":true,"worktreePath":"%s","leftoverCount":%s,"leftovers":[' \
       "$(json_escape "$worktree_path")" "$leftover_count"
-    print_count="$leftover_count"
-    if [ "$leftover_count" -gt "$max_items" ]; then
-      print_count="$max_items"
-    fi
-    first_item=true
     i=0
     while [ "$i" -lt "$print_count" ]; do
-      path="${leftovers[$i]}"
-      rel_path="${path#$worktree_path/}"
-      if [ "$first_item" = true ]; then
-        first_item=false
-      else
+      if [ "$i" -gt 0 ]; then
         printf ','
       fi
-      printf '"%s"' "$(json_escape "$rel_path")"
+      printf '"%s"' "$(json_escape "${rel_leftovers[$i]}")"
       i=$((i + 1))
     done
     printf ']}\n'
@@ -358,17 +374,8 @@ if [ "$command" = "clean" ]; then
     printf 'worktree_leftover_count=%s\n' "$leftover_count"
 
     if [ "$leftover_count" -gt 0 ]; then
-      print_count="$leftover_count"
-      if [ "$leftover_count" -gt "$max_items" ]; then
-        print_count="$max_items"
-      fi
-
-      i=0
-      while [ "$i" -lt "$print_count" ]; do
-        path="${leftovers[$i]}"
-        rel_path="${path#$worktree_path/}"
-        printf 'worktree_leftover=%s\n' "$rel_path"
-        i=$((i + 1))
+      for i in "${!rel_leftovers[@]}"; do
+        printf 'worktree_leftover=%s\n' "${rel_leftovers[$i]}"
       done
 
       if [ "$leftover_count" -gt "$max_items" ]; then
@@ -399,19 +406,16 @@ elif [ -e "$worktree_path" ]; then
 fi
 
 created="no"
-if git -C "$repo_main" show-ref --verify --quiet "refs/heads/$branch"; then
-  if [ "$needs_new_worktree" = "yes" ]; then
+if [ "$needs_new_worktree" = "yes" ]; then
+  if git -C "$repo_main" show-ref --verify --quiet "refs/heads/$branch"; then
     # Branch exists but no worktree holds it: never check the branch out
     # into the task worktree (a stale alias would silently reuse an old
     # HEAD, and the alias may be the user's own branch).
     echo "error: alias \"$branch\" matches an existing branch. Choose a different alias, or delete the branch yourself (this discards its commits): git branch -D $branch" >&2
     exit 1
   fi
-else
-  if [ "$needs_new_worktree" = "yes" ]; then
-    git -C "$repo_main" worktree add -b "$branch" "$worktree_path" >&2
-    created="yes"
-  fi
+  git -C "$repo_main" worktree add -b "$branch" "$worktree_path" >&2
+  created="yes"
 fi
 
 if [ "$json_output" = true ]; then

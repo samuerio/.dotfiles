@@ -66,14 +66,9 @@ function persistViewedPath(pi: ExtensionAPI, filePath: string): void {
 function loadViewedPathFromBranch(branch: SessionEntry[]): string | null {
     for (let i = branch.length - 1; i >= 0; i--) {
         const entry = branch[i];
-        if (
-            entry.type === "custom" &&
-            entry.customType === VIEWER_STATE_KEY &&
-            entry.data &&
-            typeof (entry.data as ViewerState).path === "string"
-        ) {
-            return (entry.data as ViewerState).path;
-        }
+        if (entry.type !== "custom" || entry.customType !== VIEWER_STATE_KEY) continue;
+        const state = entry.data as ViewerState | undefined;
+        if (typeof state?.path === "string") return state.path;
     }
     return null;
 }
@@ -119,13 +114,13 @@ async function readMarkdownFile(
         const stats = await stat(filePath);
         if (!stats.isFile()) {
             return { error: `Not a file: ${filePath}` };
-         }
+        }
         const content = await readFile(filePath, "utf8");
         return { content, bytes: stats.size };
     } catch (error: any) {
         if (error?.code === "ENOENT") {
             return { error: `File not found: ${filePath}` };
-         }
+        }
         return { error: `Failed to read ${filePath}: ${error?.message ?? "unknown error"}` };
     }
 }
@@ -181,22 +176,21 @@ class MarkdownViewerOverlayComponent {
 
     handleInput(keyData: string): void {
         const kb = this.keybindings;
-        if (kb.matches(keyData, "tui.select.cancel")) {
+        if (
+            kb.matches(keyData, "tui.select.cancel") ||
+            kb.matches(keyData, "tui.select.confirm")
+        ) {
             this.onClose();
-             return;
-         }
-        if (kb.matches(keyData, "tui.select.confirm")) {
-            this.onClose();
-             return;
-         }
+            return;
+        }
         if (kb.matches(keyData, "tui.select.up")) {
-             this.scrollBy(-1);
-             return;
-         }
+            this.scrollBy(-1);
+            return;
+        }
         if (kb.matches(keyData, "tui.select.down")) {
-             this.scrollBy(1);
-             return;
-         }
+            this.scrollBy(1);
+            return;
+        }
         if (matchesKey(keyData, "j")) {
             this.scrollBy(1);
             return;
@@ -205,11 +199,11 @@ class MarkdownViewerOverlayComponent {
             this.scrollBy(-1);
             return;
         }
-       if (matchesKey(keyData, Key.ctrl("d"))) {
+        if (matchesKey(keyData, Key.ctrl("d"))) {
             this.scrollBy(Math.floor(this.viewHeight / 2) || 1);
             return;
         }
-       if (matchesKey(keyData, Key.ctrl("u"))) {
+        if (matchesKey(keyData, Key.ctrl("u"))) {
             this.scrollBy(-Math.floor(this.viewHeight / 2) || -1);
             return;
         }
@@ -222,13 +216,13 @@ class MarkdownViewerOverlayComponent {
             return;
         }
         if (kb.matches(keyData, "tui.select.pageUp") || matchesKey(keyData, Key.left)) {
-             this.scrollBy(-this.viewHeight || -1);
-             return;
-         }
+            this.scrollBy(-this.viewHeight || -1);
+            return;
+        }
         if (kb.matches(keyData, "tui.select.pageDown") || matchesKey(keyData, Key.right)) {
-             this.scrollBy(this.viewHeight || 1);
-             return;
-         }
+            this.scrollBy(this.viewHeight || 1);
+            return;
+        }
     }
 
     render(width: number): string[] {
@@ -275,10 +269,10 @@ class MarkdownViewerOverlayComponent {
 
         for (const line of visibleLines) {
             lines.push(truncateToWidth(line, innerWidth));
-         }
+        }
         while (lines.length < headerLines + contentHeight) {
             lines.push("");
-         }
+        }
 
         if (footerLines > 0) {
             lines.push("");
@@ -292,7 +286,7 @@ class MarkdownViewerOverlayComponent {
             const truncated = truncateToWidth(line, innerWidth);
             const padding = Math.max(0, innerWidth - visibleWidth(truncated));
             return borderColor("│") + truncated + " ".repeat(padding) + borderColor("│");
-         });
+        });
 
         // Below five rows even the compact frame cannot hold one content line:
         // degrade to a bare title plus text instead of a clipped border.
@@ -314,7 +308,7 @@ class MarkdownViewerOverlayComponent {
         const titleWidth = visibleWidth(titleText);
         if (titleWidth >= width) {
             return truncateToWidth(this.theme.fg("accent", titleText.trim()), width);
-         }
+        }
         const leftWidth = Math.max(0, Math.floor((width - titleWidth) / 2));
         const rightWidth = Math.max(0, width - titleWidth - leftWidth);
         return (
@@ -344,7 +338,7 @@ class MarkdownViewerOverlayComponent {
             const start = Math.min(this.totalLines, this.scrollOffset + 1);
             const end = Math.min(this.totalLines, this.scrollOffset + this.viewHeight);
             line += this.theme.fg("dim", ` ${start}-${end}/${this.totalLines}`);
-         }
+        }
         return truncateToWidth(line, width);
     }
 
@@ -391,12 +385,12 @@ async function openViewer(
                     runtime.closed = true;
                     if (activeViewerHandle === runtime.handle) {
                         activeViewerHandle = null;
-                     }
+                    }
                     done();
-                 },
+                },
                 changeSummary,
             );
-         },
+        },
         {
             overlay: true,
             // Full terminal, no margin: the component renders exactly `rows`
@@ -406,18 +400,36 @@ async function openViewer(
                 runtime.handle = handle;
                 if (runtime.closed) {
                     handle.hide();
-                     return;
-                 }
+                    return;
+                }
                 activeViewerHandle = handle;
                 handle.focus();
-             },
-         },
+            },
+        },
     ).catch((error) => {
         if (activeViewerHandle === runtime.handle) {
             activeViewerHandle = null;
-         }
+        }
         ctx.ui.notify(error instanceof Error ? error.message : String(error), "error");
     });
+}
+
+/**
+ * Resolve `target` (cwd-relative, absolute or ~-prefixed) and open it in the
+ * viewer. Without a UI there is no overlay to draw, so print the path instead.
+ */
+async function viewFile(pi: ExtensionAPI, ctx: ExtensionContext, target: string): Promise<void> {
+    const filePath = resolveViewPath(ctx.cwd, target);
+    if (!ctx.hasUI) {
+        console.log(`Viewer not available (headless mode). File: ${filePath}`);
+        return;
+    }
+    const result = await readMarkdownFile(filePath);
+    if ("error" in result) {
+        ctx.ui.notify(result.error, "error");
+        return;
+    }
+    await openViewer(pi, ctx, filePath, result.content);
 }
 
 /** Reopen the most recently viewed file, or warn when nothing was viewed yet. */
@@ -430,17 +442,7 @@ async function viewLastFile(pi: ExtensionAPI, ctx: ExtensionContext): Promise<vo
         );
         return;
     }
-    if (!ctx.hasUI) {
-        console.log(`Viewer not available (headless mode). File: ${resolveViewPath(ctx.cwd, last)}`);
-        return;
-    }
-    const filePath = resolveViewPath(ctx.cwd, last);
-    const result = await readMarkdownFile(filePath);
-    if ("error" in result) {
-        ctx.ui.notify(result.error, "error");
-        return;
-    }
-    await openViewer(pi, ctx, filePath, result.content);
+    await viewFile(pi, ctx, last);
 }
 
 export default function viewerExtension(pi: ExtensionAPI) {
@@ -484,8 +486,8 @@ export default function viewerExtension(pi: ExtensionAPI) {
                 return {
                     content: [{ type: "text", text: `Error: ${result.error}` }],
                     details: { path: filePath, error: result.error },
-                 };
-             }
+                };
+            }
 
             if (!ctx.hasUI) {
                 persistViewedPath(pi, filePath);
@@ -496,8 +498,8 @@ export default function viewerExtension(pi: ExtensionAPI) {
                 return {
                     content: [{ type: "text", text }],
                     details: { path: filePath },
-                 };
-             }
+                };
+            }
 
             // Fire-and-forget: do not await; the tool returns immediately and the
             // user closes the overlay with Esc. done() handles cleanup.
@@ -506,8 +508,8 @@ export default function viewerExtension(pi: ExtensionAPI) {
             return {
                 content: [{ type: "text", text: `Opened viewer: ${filePath}` }],
                 details: { path: filePath },
-             };
-         },
+            };
+        },
 
         renderCall(args, theme, context) {
             const rawPath = typeof args.path === "string" ? args.path : "";
@@ -516,18 +518,18 @@ export default function viewerExtension(pi: ExtensionAPI) {
                 theme.fg("toolTitle", theme.bold("show_markdown ")) +
                 theme.fg("accent", filePath);
             return new Text(text, 0, 0);
-         },
+        },
 
         renderResult(result, { isPartial }, theme) {
             if (isPartial) {
                 return new Text(theme.fg("warning", "Processing..."), 0, 0);
-             }
+            }
             const details = result.details as ViewerDetails | undefined;
             if (details?.error) {
                 return new Text(theme.fg("error", `Error: ${details.error}`), 0, 0);
-             }
+            }
             return new Text("", 0, 0);
-         },
+        },
     });
 
     pi.registerCommand("view", {
@@ -535,24 +537,13 @@ export default function viewerExtension(pi: ExtensionAPI) {
             "View a markdown file in an overlay viewer. With no argument, " +
             "reopens the most recently viewed file in this session.",
         handler: async (args, ctx) => {
-            let target = (args ?? "").trim();
+            const target = (args ?? "").trim();
             if (!target) {
                 await viewLastFile(pi, ctx);
                 return;
             }
-            if (!ctx.hasUI) {
-                console.log(`Viewer not available (headless mode). File: ${resolveViewPath(ctx.cwd, target)}`);
-                 return;
-             }
-
-            const filePath = resolveViewPath(ctx.cwd, target);
-            const result = await readMarkdownFile(filePath);
-            if ("error" in result) {
-                ctx.ui.notify(result.error, "error");
-                 return;
-             }
-            await openViewer(pi, ctx, filePath, result.content);
-         },
+            await viewFile(pi, ctx, target);
+        },
     });
 
     // shift+alt+v: reopen the most recently viewed file, same as no-arg /view.

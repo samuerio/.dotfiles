@@ -3,7 +3,6 @@
  *
  * /files command lists files in the current git tree (plus session-referenced files)
  * and offers quick actions like reveal, open, edit, or diff.
- * /diff is kept as an alias to the same picker.
  */
 
 import { spawnSync } from "node:child_process";
@@ -20,6 +19,7 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import type {
+    ExecResult,
     ExtensionAPI,
     ExtensionContext,
     SessionEntry,
@@ -71,6 +71,14 @@ type GitStatusEntry = {
 };
 
 type FileToolName = "write" | "edit";
+
+type FileAction =
+    | "reveal"
+    | "quicklook"
+    | "open"
+    | "edit"
+    | "addToPrompt"
+    | "diff";
 
 type SessionFileChange = {
     operations: Set<FileToolName>;
@@ -203,8 +211,7 @@ const stripLineSuffix = (value: string): string => {
     const segment = result.slice(segmentStart);
     const colonIndex = segment.indexOf(":");
     if (colonIndex >= 0 && /\d/.test(segment[colonIndex + 1] ?? "")) {
-        result = result.slice(0, segmentStart + colonIndex);
-        return result;
+        return result.slice(0, segmentStart + colonIndex);
     }
 
     const lastColon = result.lastIndexOf(":");
@@ -284,13 +291,8 @@ const collectRecentFileReferences = (
 
             seen.add(normalized);
 
-            let exists = false;
-            let isDirectory = false;
-            if (existsSync(normalized)) {
-                exists = true;
-                const stats = statSync(normalized);
-                isDirectory = stats.isDirectory();
-            }
+            const exists = existsSync(normalized);
+            const isDirectory = exists && statSync(normalized).isDirectory();
 
             results.push({
                 path: normalized,
@@ -455,13 +457,16 @@ const getGitStatusMap = async (
         const entry = entries[i];
         if (!entry || entry.length < 4) continue;
         const status = entry.slice(0, 2);
-        const statusLabel = status.replace(/\s/g, "") || status.trim();
-        let filePath = entry.slice(3);
+        const statusLabel = status.replace(/\s/g, "");
+        const filePath = entry.slice(3);
+        // With -z git reverses the rename/copy pair: this entry carries the
+        // destination and the original path follows it, so only the extra field
+        // is skipped. Reading that field as the path keys the map on a path
+        // that no longer exists.
         if (
             (status.startsWith("R") || status.startsWith("C")) &&
             entries[i + 1]
         ) {
-            filePath = entries[i + 1];
             i += 1;
         }
         if (!filePath) continue;
@@ -520,6 +525,18 @@ const getGitFiles = async (
 
     return { tracked, files };
 };
+
+const isWithinRoot = (root: string | null, targetPath: string): boolean => {
+    if (!root) {
+        return false;
+    }
+
+    const relativePath = path.relative(root, targetPath);
+    return !relativePath.startsWith("..") && !path.isAbsolute(relativePath);
+};
+
+const toGitRelativePath = (gitRoot: string, absolutePath: string): string =>
+    path.relative(gitRoot, absolutePath).split(path.sep).join("/");
 
 const buildFileEntries = async (
     pi: ExtensionAPI,
@@ -600,15 +617,10 @@ const buildFileEntries = async (
         });
     }
 
-    for (const [canonicalPath, statusEntry] of statusMap.entries()) {
+    for (const [canonicalPath, statusEntry] of statusMap) {
         if (fileMap.has(canonicalPath)) {
             continue;
         }
-
-        const inRepo =
-            gitRoot !== null &&
-            !path.relative(gitRoot, canonicalPath).startsWith("..") &&
-            !path.isAbsolute(path.relative(gitRoot, canonicalPath));
 
         upsertFile({
             canonicalPath,
@@ -616,7 +628,7 @@ const buildFileEntries = async (
             isDirectory: statusEntry.isDirectory,
             exists: statusEntry.exists,
             status: statusEntry.status,
-            inRepo,
+            inRepo: isWithinRoot(gitRoot, canonicalPath),
             isTracked:
                 trackedSet.has(canonicalPath) || statusEntry.status !== "??",
         });
@@ -631,31 +643,21 @@ const buildFileEntries = async (
         const canonical = toCanonicalPath(ref.path);
         if (!canonical) continue;
 
-        const inRepo =
-            gitRoot !== null &&
-            !path.relative(gitRoot, canonical.canonicalPath).startsWith("..") &&
-            !path.isAbsolute(path.relative(gitRoot, canonical.canonicalPath));
-
         upsertFile({
             canonicalPath: canonical.canonicalPath,
             resolvedPath: canonical.canonicalPath,
             isDirectory: canonical.isDirectory,
             exists: true,
             status: statusMap.get(canonical.canonicalPath)?.status,
-            inRepo,
+            inRepo: isWithinRoot(gitRoot, canonical.canonicalPath),
             isTracked: trackedSet.has(canonical.canonicalPath),
             isReferenced: true,
         });
     }
 
-    for (const [canonicalPath, change] of sessionChanges.entries()) {
+    for (const [canonicalPath, change] of sessionChanges) {
         const canonical = toCanonicalPath(canonicalPath);
         if (!canonical) continue;
-
-        const inRepo =
-            gitRoot !== null &&
-            !path.relative(gitRoot, canonical.canonicalPath).startsWith("..") &&
-            !path.isAbsolute(path.relative(gitRoot, canonical.canonicalPath));
 
         upsertFile({
             canonicalPath: canonical.canonicalPath,
@@ -663,7 +665,7 @@ const buildFileEntries = async (
             isDirectory: canonical.isDirectory,
             exists: true,
             status: statusMap.get(canonical.canonicalPath)?.status,
-            inRepo,
+            inRepo: isWithinRoot(gitRoot, canonical.canonicalPath),
             isTracked: trackedSet.has(canonical.canonicalPath),
             hasSessionChange: true,
             lastTimestamp: change.lastTimestamp,
@@ -722,12 +724,37 @@ const getEditableContent = (target: FileEntry): EditCheckResult => {
     return { allowed: true, content: buffer.toString("utf8") };
 };
 
+const canDiffFile = (
+    file: FileEntry | undefined,
+    gitRoot: string | null,
+): boolean => Boolean(file && file.isTracked && !file.isDirectory && gitRoot);
+
+const requireExistingPath = (
+    ctx: ExtensionContext,
+    target: FileEntry,
+): boolean => {
+    if (existsSync(target.resolvedPath)) {
+        return true;
+    }
+
+    ctx.ui.notify(`File not found: ${target.displayPath}`, "error");
+    return false;
+};
+
+const reportCommandFailure = (
+    ctx: ExtensionContext,
+    result: ExecResult,
+    fallbackMessage: string,
+): void => {
+    if (result.code !== 0) {
+        ctx.ui.notify(result.stderr?.trim() || fallbackMessage, "error");
+    }
+};
+
 const showActionSelector = async (
     ctx: ExtensionContext,
     options: { canQuickLook: boolean; canEdit: boolean; canDiff: boolean },
-): Promise<
-    "reveal" | "quicklook" | "open" | "edit" | "addToPrompt" | "diff" | null
-> => {
+): Promise<FileAction | null> => {
     const actions: SelectItem[] = [
         ...(options.canDiff
             ? [{ value: "diff", label: "Diff in VS Code" }]
@@ -741,9 +768,7 @@ const showActionSelector = async (
         ...(options.canEdit ? [{ value: "edit", label: "Edit" }] : []),
     ];
 
-    return ctx.ui.custom<
-        "reveal" | "quicklook" | "open" | "edit" | "addToPrompt" | "diff" | null
-    >((tui, theme, _kb, done) => {
+    return ctx.ui.custom<FileAction | null>((tui, theme, _kb, done) => {
         const container = new Container();
         container.addChild(new DynamicBorder((str) => theme.fg("accent", str)));
         container.addChild(
@@ -758,16 +783,7 @@ const showActionSelector = async (
             noMatch: (text) => theme.fg("warning", text),
         });
 
-        selectList.onSelect = (item) =>
-            done(
-                item.value as
-                    | "reveal"
-                    | "quicklook"
-                    | "open"
-                    | "edit"
-                    | "addToPrompt"
-                    | "diff",
-            );
+        selectList.onSelect = (item) => done(item.value as FileAction);
         selectList.onCancel = () => done(null);
 
         container.addChild(selectList);
@@ -798,18 +814,13 @@ const openPath = async (
     ctx: ExtensionContext,
     target: FileEntry,
 ): Promise<void> => {
-    if (!existsSync(target.resolvedPath)) {
-        ctx.ui.notify(`File not found: ${target.displayPath}`, "error");
+    if (!requireExistingPath(ctx, target)) {
         return;
     }
 
     const command = process.platform === "darwin" ? "open" : "code";
     const result = await pi.exec(command, [target.resolvedPath]);
-    if (result.code !== 0) {
-        const errorMessage =
-            result.stderr?.trim() || `Failed to open ${target.displayPath}`;
-        ctx.ui.notify(errorMessage, "error");
-    }
+    reportCommandFailure(ctx, result, `Failed to open ${target.displayPath}`);
 };
 
 const openExternalEditor = (
@@ -886,17 +897,17 @@ const revealPath = async (
     ctx: ExtensionContext,
     target: FileEntry,
 ): Promise<void> => {
-    if (!existsSync(target.resolvedPath)) {
-        ctx.ui.notify(`File not found: ${target.displayPath}`, "error");
+    if (!requireExistingPath(ctx, target)) {
         return;
     }
 
     const isDirectory =
         target.isDirectory || statSync(target.resolvedPath).isDirectory();
-    let command = "open";
-    let args: string[] = [];
+    let command: string;
+    let args: string[];
 
     if (process.platform === "darwin") {
+        command = "open";
         args = isDirectory
             ? [target.resolvedPath]
             : ["-R", target.resolvedPath];
@@ -910,11 +921,7 @@ const revealPath = async (
     }
 
     const result = await pi.exec(command, args);
-    if (result.code !== 0) {
-        const errorMessage =
-            result.stderr?.trim() || `Failed to reveal ${target.displayPath}`;
-        ctx.ui.notify(errorMessage, "error");
-    }
+    reportCommandFailure(ctx, result, `Failed to reveal ${target.displayPath}`);
 };
 
 const quickLookPath = async (
@@ -927,8 +934,7 @@ const quickLookPath = async (
         return;
     }
 
-    if (!existsSync(target.resolvedPath)) {
-        ctx.ui.notify(`File not found: ${target.displayPath}`, "error");
+    if (!requireExistingPath(ctx, target)) {
         return;
     }
 
@@ -940,12 +946,11 @@ const quickLookPath = async (
     }
 
     const result = await pi.exec("qlmanage", ["-p", target.resolvedPath]);
-    if (result.code !== 0) {
-        const errorMessage =
-            result.stderr?.trim() ||
-            `Failed to Quick Look ${target.displayPath}`;
-        ctx.ui.notify(errorMessage, "error");
-    }
+    reportCommandFailure(
+        ctx,
+        result,
+        `Failed to Quick Look ${target.displayPath}`,
+    );
 };
 
 const openDiff = async (
@@ -959,10 +964,7 @@ const openDiff = async (
         return;
     }
 
-    const relativePath = path
-        .relative(gitRoot, target.resolvedPath)
-        .split(path.sep)
-        .join("/");
+    const relativePath = toGitRelativePath(gitRoot, target.resolvedPath);
     const tmpDir = mkdtempSync(path.join(os.tmpdir(), "pi-files-"));
     const tmpFile = path.join(tmpDir, path.basename(target.displayPath));
 
@@ -976,9 +978,11 @@ const openDiff = async (
             cwd: gitRoot,
         });
         if (result.code !== 0) {
-            const errorMessage =
-                result.stderr?.trim() || `Failed to diff ${target.displayPath}`;
-            ctx.ui.notify(errorMessage, "error");
+            reportCommandFailure(
+                ctx,
+                result,
+                `Failed to diff ${target.displayPath}`,
+            );
             return;
         }
         writeFileSync(tmpFile, result.stdout ?? "", "utf8");
@@ -998,12 +1002,11 @@ const openDiff = async (
     const openResult = await pi.exec("code", ["--diff", tmpFile, workingPath], {
         cwd: gitRoot,
     });
-    if (openResult.code !== 0) {
-        const errorMessage =
-            openResult.stderr?.trim() ||
-            `Failed to open diff for ${target.displayPath}`;
-        ctx.ui.notify(errorMessage, "error");
-    }
+    reportCommandFailure(
+        ctx,
+        openResult,
+        `Failed to open diff for ${target.displayPath}`,
+    );
 };
 
 const addFileToPrompt = (ctx: ExtensionContext, target: FileEntry): void => {
@@ -1024,19 +1027,20 @@ const runActionForFile = async (
     const canQuickLook =
         process.platform === "darwin" && !selected.isDirectory;
     const editCheck = getEditableContent(selected);
-    const canDiff =
-        selected.isTracked && !selected.isDirectory && Boolean(gitRoot);
 
     const action = await showActionSelector(ctx, {
         canQuickLook,
         canEdit: editCheck.allowed,
-        canDiff,
+        canDiff: canDiffFile(selected, gitRoot),
     });
     if (!action) {
         return;
     }
 
     switch (action) {
+        case "reveal":
+            await revealPath(pi, ctx, selected);
+            break;
         case "quicklook":
             await quickLookPath(pi, ctx, selected);
             break;
@@ -1059,17 +1063,14 @@ const runActionForFile = async (
         case "diff":
             await openDiff(pi, ctx, selected, gitRoot);
             break;
-        default:
-            await revealPath(pi, ctx, selected);
-            break;
     }
 };
 
 const showFileSelector = async (
     ctx: ExtensionContext,
     files: FileEntry[],
-    selectedPath?: string | null,
-    gitRoot?: string | null,
+    selectedPath: string | null,
+    gitRoot: string | null,
 ): Promise<{ selected: FileEntry | null; quickAction: "diff" | null }> => {
     const items: SelectItem[] = files.map((file) => {
         const directoryLabel = file.isDirectory ? " [directory]" : "";
@@ -1185,11 +1186,7 @@ const showFileSelector = async (
                                 (entry) =>
                                     entry.canonicalPath === selected.value,
                             );
-                            const canDiff =
-                                file?.isTracked &&
-                                !file.isDirectory &&
-                                Boolean(gitRoot);
-                            if (!canDiff) {
+                            if (!canDiffFile(file, gitRoot)) {
                                 ctx.ui.notify(
                                     "Diff is only available for tracked files",
                                     "warning",
@@ -1310,10 +1307,10 @@ export default function (pi: ExtensionAPI): void {
             const gitRoot = await getGitRoot(pi, ctx.cwd);
             let isTracked = false;
             if (gitRoot && !canonical.isDirectory) {
-                const relativePath = path
-                    .relative(gitRoot, canonical.canonicalPath)
-                    .split(path.sep)
-                    .join("/");
+                const relativePath = toGitRelativePath(
+                    gitRoot,
+                    canonical.canonicalPath,
+                );
                 const trackedResult = await pi.exec(
                     "git",
                     ["ls-files", "-z", "--error-unmatch", "--", relativePath],

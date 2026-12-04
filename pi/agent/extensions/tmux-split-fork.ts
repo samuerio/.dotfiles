@@ -1,27 +1,8 @@
 import type { ExtensionAPI, ExtensionCommandContext } from "@earendil-works/pi-coding-agent";
-import { existsSync, promises as fs } from "node:fs";
+import { promises as fs } from "node:fs";
 import * as path from "node:path";
 import { randomUUID } from "node:crypto";
-
-function shellQuote(value: string): string {
-	if (value.length === 0) return "''";
-	return `'${value.replace(/'/g, `'"'"'`)}'`;
-}
-
-function getPiInvocationParts(): string[] {
-	const currentScript = process.argv[1];
-	if (currentScript && existsSync(currentScript)) {
-		return [process.execPath, currentScript];
-	}
-
-	const execName = path.basename(process.execPath).toLowerCase();
-	const isGenericRuntime = /^(node|bun)(\.exe)?$/.test(execName);
-	if (!isGenericRuntime) {
-		return [process.execPath];
-	}
-
-	return ["pi"];
-}
+import { getPiInvocationParts, shellQuote } from "./lib/pi-invocation.ts";
 
 function buildPiStartupCommand(sessionFile: string | undefined, prompt: string): string[] {
 	const commandParts = [...getPiInvocationParts()];
@@ -78,75 +59,33 @@ function getTmuxPaneId(): string | undefined {
 	return process.env.TMUX_PANE?.trim();
 }
 
-async function getWindowId(pi: ExtensionAPI, paneId: string): Promise<string | null> {
-	const { stdout, code } = await pi.exec("tmux", [
-		"display-message",
-		"-p",
-		"-t",
-		paneId,
-		"#{window_id}",
-	]);
-	if (code !== 0) return null;
-	return stdout.trim() || null;
-}
-
-async function splitTmuxRight(pi: ExtensionAPI, cwd: string): Promise<string | null> {
+/**
+ * Split the current tmux window to the right and return the new pane's id, or
+ * null when tmux refused the split or reported no pane (nothing was created in
+ * the flag-rejection case, so the caller's failure path leaves no stray split).
+ */
+export async function splitTmuxRight(pi: ExtensionAPI, cwd: string): Promise<string | null> {
 	const paneId = getTmuxPaneId();
 	if (!paneId) return null;
 
-	const windowId = await getWindowId(pi, paneId);
-	if (!windowId) return null;
-
-	// Collect existing pane IDs before split so we can detect the new one by diff.
-	const beforeResult = await pi.exec("tmux", [
-		"list-panes",
-		"-t",
-		windowId,
-		"-F",
-		"#{pane_id}",
-	]);
-	const before = new Set(
-		beforeResult.stdout
-			.trim()
-			.split("\n")
-			.map((s) => s.trim())
-			.filter((s) => s.length > 0),
-	);
-
-	// split-window -h splits the target pane horizontally; -d keeps focus on original.
-	const splitResult = await pi.exec("tmux", [
+	// -h splits horizontally (new pane on the right); -d keeps focus on the
+	// original pane; -P -F makes tmux print the new pane's id, so we never have
+	// to infer which pane is new (a failed or raced before/after listing diff
+	// could pick the wrong pane, e.g. the one running pi).
+	const { stdout, code } = await pi.exec("tmux", [
 		"split-window",
 		"-h",
 		"-d",
+		"-P",
+		"-F",
+		"#{pane_id}",
 		"-c",
 		cwd,
 		"-t",
 		paneId,
 	]);
-	if (splitResult.code !== 0) {
-		return null;
-	}
-
-	// Locate the newly created pane by diffing before/after pane IDs.
-	const afterResult = await pi.exec("tmux", [
-		"list-panes",
-		"-t",
-		windowId,
-		"-F",
-		"#{pane_id}",
-	]);
-	if (afterResult.code !== 0) {
-		return null;
-	}
-
-	const newPaneId = afterResult.stdout
-		.trim()
-		.split("\n")
-		.map((s) => s.trim())
-		.filter((s) => s.length > 0)
-		.find((id) => !before.has(id));
-
-	return newPaneId ?? null;
+	if (code !== 0) return null;
+	return stdout.trim() || null;
 }
 
 async function sendCommandToTmuxPane(pi: ExtensionAPI, paneId: string, commandParts: string[]): Promise<boolean> {
@@ -160,6 +99,18 @@ async function sendCommandToTmuxPane(pi: ExtensionAPI, paneId: string, commandPa
 
 	const enterResult = await pi.exec("tmux", ["send-keys", "-t", paneId, "Enter"]);
 	return enterResult.code === 0;
+}
+
+/** Report a failed /split-fork, keeping the already written fork file discoverable. */
+function reportSplitFailure(
+	ctx: ExtensionCommandContext,
+	message: string,
+	forkedSessionFile: string | undefined,
+): void {
+	ctx.ui.notify(message, "error");
+	if (forkedSessionFile) {
+		ctx.ui.notify(`Forked session was created: ${forkedSessionFile}`, "info");
+	}
 }
 
 export default function (pi: ExtensionAPI): void {
@@ -179,19 +130,17 @@ export default function (pi: ExtensionAPI): void {
 
 			const newPaneId = await splitTmuxRight(pi, ctx.cwd);
 			if (!newPaneId) {
-				ctx.ui.notify("Failed to create tmux split.", "error");
-				if (forkedSessionFile) {
-					ctx.ui.notify(`Forked session was created: ${forkedSessionFile}`, "info");
-				}
+				reportSplitFailure(ctx, "Failed to create tmux split.", forkedSessionFile);
 				return;
 			}
 
 			const sent = await sendCommandToTmuxPane(pi, newPaneId, startupCommand);
 			if (!sent) {
-				ctx.ui.notify("Failed to send startup command to the new tmux pane.", "error");
-				if (forkedSessionFile) {
-					ctx.ui.notify(`Forked session was created: ${forkedSessionFile}`, "info");
-				}
+				reportSplitFailure(
+					ctx,
+					"Failed to send startup command to the new tmux pane.",
+					forkedSessionFile,
+				);
 				return;
 			}
 

@@ -8,16 +8,29 @@
  */
 
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
-import { Markdown, type MarkdownTheme } from "@earendil-works/pi-tui";
+import {
+    Markdown,
+    replaceControlCharacters,
+    stripTerminalSequences,
+    type MarkdownTheme,
+} from "@earendil-works/pi-tui";
 
 const inTmux = (): boolean => Boolean(process.env.TMUX);
 
-const getNotifyWindowId = async (pi: ExtensionAPI): Promise<string | null> => {
+/** tmux window hosting this pi pane, or null when it cannot be resolved. */
+const getCurrentWindowId = async (pi: ExtensionAPI): Promise<string | null> => {
     const paneId = process.env.TMUX_PANE?.trim();
     if (!paneId) return null;
 
-    const windowId = await getWindowIdFromPaneId(pi, paneId);
-    return windowId;
+    const { stdout, code } = await pi.exec("tmux", [
+        "display-message",
+        "-p",
+        "-t",
+        paneId,
+        "#{window_id}",
+    ]);
+    if (code !== 0) return null;
+    return stdout.trim() || null;
 };
 
 const getActiveClientWindowIds = async (
@@ -39,8 +52,8 @@ const getActiveClientWindowIds = async (
 };
 
 const shouldNotifyInTmux = async (pi: ExtensionAPI): Promise<boolean> => {
-    const notifyWindowId = await getNotifyWindowId(pi);
-    if (!notifyWindowId) {
+    const currentWindowId = await getCurrentWindowId(pi);
+    if (!currentWindowId) {
         // If we cannot resolve the source window, default to notifying.
         return true;
     }
@@ -52,29 +65,13 @@ const shouldNotifyInTmux = async (pi: ExtensionAPI): Promise<boolean> => {
     }
 
     // Silent when any active client is currently focused on the same window.
-    return !activeWindowIds.includes(notifyWindowId);
-};
-
-const getWindowIdFromPaneId = async (
-    pi: ExtensionAPI,
-    paneId: string,
-): Promise<string | null> => {
-    const { stdout, code } = await pi.exec("tmux", [
-        "display-message",
-        "-p",
-        "-t",
-        paneId,
-        "#{window_id}",
-    ]);
-    if (code !== 0) return null;
-    return stdout.trim() || null;
+    return !activeWindowIds.includes(currentWindowId);
 };
 
 const markWindowAsUnread = async (
     pi: ExtensionAPI,
     windowId: string,
 ): Promise<boolean> => {
-    // Set @unread option
     const { code: setCode } = await pi.exec("tmux", [
         "set",
         "-w",
@@ -101,20 +98,25 @@ const sendTmuxMessage = async (
     if (!text) return false;
 
     const { code } = await pi.exec("tmux", ["display-message", text]);
+    if (code !== 0) return false;
 
-    // If message sent successfully, mark the window as unread
-    if (code === 0) {
-        const windowId = await getNotifyWindowId(pi);
-        if (windowId) {
-            await markWindowAsUnread(pi, windowId);
-        }
+    // Mark the originating window as unread so the status line shows it.
+    const windowId = await getCurrentWindowId(pi);
+    if (windowId) {
+        await markWindowAsUnread(pi, windowId);
     }
-
-    return code === 0;
+    return true;
 };
 
 const notifyDesktop = (title: string, body: string): void => {
-    process.stdout.write(`\x1b]777;notify;${title};${body}\x07`);
+    // OSC 777 ends at the first BEL, and a bare ESC inside the payload makes a
+    // terminal abort the OSC and start a new sequence, so model output carrying
+    // either byte breaks out of the notification (an OSC 52 in it would even
+    // overwrite the clipboard). Strip whole sequences first so their parameter
+    // bytes vanish with them, then flatten the controls that survive alone.
+    const safe = (value: string): string =>
+        replaceControlCharacters(stripTerminalSequences(value));
+    process.stdout.write(`\x1b]777;notify;${safe(title)};${safe(body)}\x07`);
 };
 
 const isTextPart = (part: unknown): part is { type: "text"; text: string } =>

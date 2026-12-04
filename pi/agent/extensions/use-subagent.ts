@@ -4,9 +4,7 @@ import type {
 } from "@earendil-works/pi-coding-agent";
 import { fuzzyFilter, type AutocompleteItem } from "@earendil-works/pi-tui";
 
-// ─── Mode definitions (directives migrated verbatim from
-// prompts/fork-subagent.md, prompts/use-subagent.md, prompts/fanout.md and the ad-hoc
-// "use subagents as need, no wait" phrasing) ──────────────────────────
+// ─── Mode definitions ────────────────────────────────────────────
 
 interface DispatchMode {
 	value: string; // flag spelling, e.g. "--fork"; parsed by exact match only
@@ -48,9 +46,8 @@ const MODE_FLAGS = MODES.map((m) => m.value).join(" | ");
 
 // ─── Prompt construction ─────────────────────────────────────────
 
-// Mirrors the retired prompt templates' shape: "$ARGUMENTS; use fresh
-// subagent, no wait." An empty task keeps the directive alone; the model
-// then treats the conversation itself as the work.
+// An empty task keeps the directive alone; the model then treats the
+// conversation itself as the work.
 function buildPrompt(mode: DispatchMode, task: string): string {
 	return [task.trim(), mode.directive].filter(Boolean).join("; ");
 }

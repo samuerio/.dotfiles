@@ -36,9 +36,7 @@ export interface ModelRoute {
 }
 
 function normalizeThinkingLevel(level: unknown): ThinkingLevel | undefined {
-    return THINKING_LEVELS.includes(level as ThinkingLevel)
-        ? (level as ThinkingLevel)
-        : undefined;
+    return THINKING_LEVELS.find((candidate) => candidate === level);
 }
 
 function pinToRoute(pin: unknown, source: string): ModelRoute | undefined {

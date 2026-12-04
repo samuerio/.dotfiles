@@ -16,7 +16,7 @@ import type {
     ExtensionContext,
 } from "@earendil-works/pi-coding-agent";
 import { BorderedLoader } from "@earendil-works/pi-coding-agent";
-import { resolveWorkerModel, workerComplete } from "./lib/worker.ts";
+import { extractText, resolveWorkerModel, workerComplete } from "./lib/worker.ts";
 import {
     type Component,
     Editor,
@@ -43,13 +43,6 @@ type QnAResult =
     | { kind: "submit"; text: string }
     | { kind: "editor"; text: string }
     | null;
-
-function extractText(response: { content: { type: string; text?: string }[] }): string {
-    return response.content
-        .filter((c): c is { type: "text"; text: string } => c.type === "text")
-        .map((c) => c.text)
-        .join("\n");
-}
 
 const SYSTEM_PROMPT = `You are a question extractor. Given text from a conversation, extract any questions that need answering.
 
@@ -88,21 +81,14 @@ Example output:
  * Parse the JSON response from the LLM
  */
 function parseExtractionResult(text: string): ExtractionResult | null {
+    // The model may wrap its JSON in a markdown code block.
+    const match = text.match(/```(?:json)?\s*([\s\S]*?)```/);
+    const jsonText = match ? match[1].trim() : text;
     try {
-        // Try to find JSON in the response (it might be wrapped in markdown code blocks)
-        let jsonStr = text;
-
-        // Remove markdown code block if present
-        const jsonMatch = text.match(/```(?:json)?\s*([\s\S]*?)```/);
-        if (jsonMatch) {
-            jsonStr = jsonMatch[1].trim();
-        }
-
-        const parsed = JSON.parse(jsonStr);
-        if (parsed && Array.isArray(parsed.questions)) {
-            return parsed as ExtractionResult;
-        }
-        return null;
+        const parsed = JSON.parse(jsonText);
+        return parsed && Array.isArray(parsed.questions)
+            ? (parsed as ExtractionResult)
+            : null;
     } catch {
         return null;
     }
@@ -163,11 +149,6 @@ class QnAComponent implements Component {
         };
     }
 
-    private allQuestionsAnswered(): boolean {
-        this.saveCurrentAnswer();
-        return this.answers.every((a) => (a?.trim() || "").length > 0);
-    }
-
     private saveCurrentAnswer(): void {
         this.answers[this.currentIndex] = this.editor.getText();
     }
@@ -176,7 +157,7 @@ class QnAComponent implements Component {
         if (index < 0 || index >= this.questions.length) return;
         this.saveCurrentAnswer();
         this.currentIndex = index;
-        this.editor.setText(this.answers[index] || "");
+        this.editor.setText(this.answers[index]);
         this.invalidate();
     }
 
@@ -188,7 +169,7 @@ class QnAComponent implements Component {
         for (let i = 0; i < this.questions.length; i++) {
             const q = this.questions[i];
             const a =
-                this.answers[i]?.trim() ||
+                this.answers[i].trim() ||
                 (includeNoAnswer ? "(no answer)" : "");
             parts.push(`Q: ${q.question}`);
             if (q.context) {
@@ -208,6 +189,7 @@ class QnAComponent implements Component {
     private switchToEditor(): void {
         this.onDone({ kind: "editor", text: this.buildResponse(false) });
     }
+
     private cancel(): void {
         this.onDone(null);
     }
@@ -261,7 +243,6 @@ class QnAComponent implements Component {
             this.invalidate();
         }
 
-
         // Ctrl+E: switch to the full editor with all Q/A as editable text
         if (matchesKey(data, Key.ctrl("e"))) {
             this.switchToEditor();
@@ -284,26 +265,26 @@ class QnAComponent implements Component {
             return;
         }
 
-        // Arrow up/down for question navigation when editor is empty
-        // (Editor handles its own cursor navigation when there's content)
-        if (matchesKey(data, Key.up) && this.editor.getText() === "") {
-            if (this.currentIndex > 0) {
-                this.navigateTo(this.currentIndex - 1);
-                this.tui.requestRender();
-                return;
-            }
+        // Arrow up/down navigate questions while the editor is empty
+        // (otherwise the editor moves its own cursor).
+        const editorEmpty = this.editor.getText() === "";
+        if (editorEmpty && matchesKey(data, Key.up) && this.currentIndex > 0) {
+            this.navigateTo(this.currentIndex - 1);
+            this.tui.requestRender();
+            return;
         }
-        if (matchesKey(data, Key.down) && this.editor.getText() === "") {
-            if (this.currentIndex < this.questions.length - 1) {
-                this.navigateTo(this.currentIndex + 1);
-                this.tui.requestRender();
-                return;
-            }
+        if (
+            editorEmpty &&
+            matchesKey(data, Key.down) &&
+            this.currentIndex < this.questions.length - 1
+        ) {
+            this.navigateTo(this.currentIndex + 1);
+            this.tui.requestRender();
+            return;
         }
 
-        // Handle Enter ourselves (editor's submit is disabled)
-        // Plain Enter moves to next question or shows confirmation on last question
-        // Shift+Enter adds a newline (handled by editor)
+        // Enter advances to the next question (confirmation on the last one);
+        // Shift+Enter is a newline, handled by the editor.
         if (
             matchesKey(data, Key.enter) &&
             !matchesKey(data, Key.shift("enter"))
@@ -335,9 +316,6 @@ class QnAComponent implements Component {
         const boxWidth = Math.min(width - 4, 120); // Allow wider box
         const contentWidth = boxWidth - 4; // 2 chars padding on each side
 
-        // Helper to create horizontal lines (dim the whole thing at once)
-        const horizontalLine = (count: number) => "─".repeat(count);
-
         // Helper to create a box line
         const boxLine = (content: string, leftPad: number = 2): string => {
             const paddedContent = " ".repeat(leftPad) + content;
@@ -360,30 +338,26 @@ class QnAComponent implements Component {
             return line + " ".repeat(Math.max(0, width - len));
         };
 
+        // Full-width box border; dimmed as one piece so the escapes do not
+        // interrupt the horizontal run.
+        const rule = (left: string, right: string): string =>
+            padToWidth(this.dim(left + "─".repeat(boxWidth - 2) + right));
+
         // Title
-        lines.push(
-            padToWidth(this.dim("╭" + horizontalLine(boxWidth - 2) + "╮")),
-        );
+        lines.push(rule("╭", "╮"));
         const title = `${this.bold(this.cyan("Questions"))} ${this.dim(`(${this.currentIndex + 1}/${this.questions.length})`)}`;
         lines.push(padToWidth(boxLine(title)));
-        lines.push(
-            padToWidth(this.dim("├" + horizontalLine(boxWidth - 2) + "┤")),
-        );
+        lines.push(rule("├", "┤"));
 
-        // Progress indicator
-        const progressParts: string[] = [];
-        for (let i = 0; i < this.questions.length; i++) {
-            const answered = (this.answers[i]?.trim() || "").length > 0;
-            const current = i === this.currentIndex;
-            if (current) {
-                progressParts.push(this.cyan("●"));
-            } else if (answered) {
-                progressParts.push(this.green("●"));
-            } else {
-                progressParts.push(this.dim("○"));
-            }
-        }
-        lines.push(padToWidth(boxLine(progressParts.join(" "))));
+        // Progress indicator: one dot per question (current, answered, open)
+        const progress = this.questions
+            .map((_, i) => {
+                if (i === this.currentIndex) return this.cyan("●");
+                if (this.answers[i].trim()) return this.green("●");
+                return this.dim("○");
+            })
+            .join(" ");
+        lines.push(padToWidth(boxLine(progress)));
         lines.push(padToWidth(emptyBoxLine()));
 
         // Current question
@@ -426,19 +400,14 @@ class QnAComponent implements Component {
 
         lines.push(padToWidth(emptyBoxLine()));
 
-        // Confirmation dialog or footer with controls
+        // Footer: confirmation prompt or the key controls
+        lines.push(rule("├", "┤"));
         if (this.showingConfirmation) {
-            lines.push(
-                padToWidth(this.dim("├" + horizontalLine(boxWidth - 2) + "┤")),
-            );
             const confirmMsg = `${this.yellow("Submit all answers?")} ${this.dim("(Enter/y to confirm, Esc/n to cancel)")}`;
             lines.push(
                 padToWidth(boxLine(truncateToWidth(confirmMsg, contentWidth))),
             );
         } else {
-            lines.push(
-                padToWidth(this.dim("├" + horizontalLine(boxWidth - 2) + "┤")),
-            );
             const controls = this.pendingEscape
                 ? `${this.yellow("Press Esc again to cancel")} ${this.dim("· any other key to continue")}`
                 : `${this.dim("Tab/Enter")} next · ${this.dim("Shift+Tab")} prev · ${this.dim("Shift+Enter")} newline · ${this.dim("Ctrl+E")} editor · ${this.dim("Esc×2")} cancel`;
@@ -446,9 +415,7 @@ class QnAComponent implements Component {
                 padToWidth(boxLine(truncateToWidth(controls, contentWidth))),
             );
         }
-        lines.push(
-            padToWidth(this.dim("╰" + horizontalLine(boxWidth - 2) + "╯")),
-        );
+        lines.push(rule("╰", "╯"));
 
         this.cachedWidth = width;
         this.cachedLines = lines;
@@ -479,27 +446,20 @@ export default function (pi: ExtensionAPI) {
 
         for (let i = branch.length - 1; i >= 0; i--) {
             const entry = branch[i];
-            if (entry.type === "message") {
-                const msg = entry.message;
-                if ("role" in msg && msg.role === "assistant") {
-                    if (msg.stopReason !== "stop") {
-                        ctx.ui.notify(
-                            `Last assistant message incomplete (${msg.stopReason})`,
-                            "error",
-                        );
-                        return;
-                    }
-                    const textParts = msg.content
-                        .filter(
-                            (c): c is { type: "text"; text: string } =>
-                                c.type === "text",
-                        )
-                        .map((c) => c.text);
-                    if (textParts.length > 0) {
-                        lastAssistantText = textParts.join("\n");
-                        break;
-                    }
-                }
+            if (entry.type !== "message") continue;
+            const msg = entry.message;
+            if (msg.role !== "assistant") continue;
+            if (msg.stopReason !== "stop") {
+                ctx.ui.notify(
+                    `Last assistant message incomplete (${msg.stopReason})`,
+                    "error",
+                );
+                return;
+            }
+            // A message counts as long as it carries a text block.
+            if (msg.content.some((c) => c.type === "text")) {
+                lastAssistantText = extractText(msg);
+                break;
             }
         }
 
@@ -509,7 +469,13 @@ export default function (pi: ExtensionAPI) {
         }
 
         // Run extraction with loader UI
-        const extractionResult = await ctx.ui.custom<ExtractionResult | null>(
+        // A worker failure used to resolve the same null an Esc produces, so the
+        // caller could not tell them apart and reported "Cancelled" right below
+        // the extraction error. The failure rides out through done: once the
+        // component mounts, nothing else can settle this promise.
+        const extractionResult = await ctx.ui.custom<
+            ExtractionResult | { error: string } | null
+        >(
             (tui, theme, _kb, done) => {
                 const loader = new BorderedLoader(
                     tui,
@@ -557,13 +523,9 @@ export default function (pi: ExtensionAPI) {
 
                 doExtract()
                     .then(done)
-                    .catch((err) => {
-                        ctx.ui.notify(
-                            `Extraction failed: ${err instanceof Error ? err.message : String(err)}`,
-                            "error",
-                        );
-                        done(null);
-                    });
+                    .catch((err) =>
+                        done({ error: err instanceof Error ? err.message : String(err) }),
+                    );
 
                 return loader;
             },
@@ -571,6 +533,11 @@ export default function (pi: ExtensionAPI) {
 
         if (extractionResult === null) {
             ctx.ui.notify("Cancelled", "info");
+            return;
+        }
+
+        if ("error" in extractionResult) {
+            ctx.ui.notify(`Extraction failed: ${extractionResult.error}`, "error");
             return;
         }
 

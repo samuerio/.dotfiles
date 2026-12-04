@@ -246,6 +246,79 @@ describe("tick: cross-second dedupe and mutual exclusion", () => {
     });
 });
 
+describe("tick: the claim is keyed on the slot", () => {
+    /** Run directories of one task; notice.json is not a run. */
+    function runStamps(taskId: string): string[] {
+        return readdirSync(taskRunsDir(taskId)).filter((entry) => entry.includes("-"));
+    }
+
+    test("the run directory is named after the slot, not the pass clock", () => {
+        const task = makeTask({ createdAt: at(6, 8, 0) });
+        const harness = newHarness();
+        tickAt(at(6, 8, 3, 10), harness);
+
+        assert.equal(harness.dispatches.length, 1);
+        // The slot after the anchor (08:00:00) is 08:01:00. The pass ran at
+        // 08:03:10, and that second must not reach the directory name.
+        assert.equal(harness.dispatches[0].stamp, stampOf(at(6, 8, 1, 0)));
+        assert.notEqual(harness.dispatches[0].stamp, stampOf(at(6, 8, 3, 10)));
+        assert.deepEqual(runStamps(task.id), [harness.dispatches[0].stamp]);
+    });
+
+    test("a second pass that saw the same slot in a later second is a no-op", () => {
+        const task = makeTask({ createdAt: at(6, 8, 0, 30) });
+        const first = newHarness();
+        tickAt(at(6, 8, 1, 59), first);
+        assert.equal(first.dispatches.length, 1);
+        assert.equal(first.dispatches[0].stamp, stampOf(at(6, 8, 1, 0)));
+
+        // Two overlapping ticks read the watermark before either wrote it.
+        // Clearing it reproduces the loser's stale view without a second
+        // process: same anchor, hence the same slot, one second later.
+        writeWatermark(task.id, null);
+
+        const second = newHarness();
+        const result = tickAt(at(6, 8, 2, 0), second);
+        assert.deepEqual(second.dispatches, [], "the claim, not the clock, decides");
+        assert.deepEqual(result.dispatched, []);
+        assert.deepEqual(runStamps(task.id), [stampOf(at(6, 8, 1, 0))]);
+        assert.ok(
+            !second.logs.some((line) => line.includes("claim failed")),
+            "a lost claim is benign, not a logged failure",
+        );
+    });
+
+    test("a pass well past its slot still claims that slot, so a repeat pass cannot re-fire it", () => {
+        const task = makeTask({ createdAt: at(6, 8, 0) });
+        const first = newHarness();
+        // 08:07:10 is still inside the catch-up window, so the owed slot runs.
+        tickAt(at(6, 8, 7, 10), first);
+        assert.equal(first.dispatches.length, 1);
+        assert.equal(first.dispatches[0].stamp, stampOf(at(6, 8, 1, 0)));
+
+        writeWatermark(task.id, null);
+        const second = newHarness();
+        tickAt(at(6, 8, 9, 59), second);
+        assert.deepEqual(second.dispatches, []);
+        assert.deepEqual(runStamps(task.id), [stampOf(at(6, 8, 1, 0))]);
+    });
+
+    test("a later slot still dispatches: the claim only blocks the slot it owns", () => {
+        const task = makeTask({ createdAt: at(6, 8, 0) });
+        tickAt(at(6, 8, 1, 10), newHarness());
+
+        const next = newHarness();
+        // The watermark advanced to 08:01:10, so the next owed slot is 08:02:00.
+        tickAt(at(6, 8, 2, 10), next);
+        assert.equal(next.dispatches.length, 1);
+        assert.equal(next.dispatches[0].stamp, stampOf(at(6, 8, 2, 0)));
+        assert.deepEqual(runStamps(task.id).sort(), [
+            stampOf(at(6, 8, 1, 0)),
+            stampOf(at(6, 8, 2, 0)),
+        ]);
+    });
+});
+
 describe("tick: once", () => {
     test("a once task fires for its first due slot only", () => {
         const task = makeTask({

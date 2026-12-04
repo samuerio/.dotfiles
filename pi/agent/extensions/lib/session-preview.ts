@@ -96,17 +96,13 @@ function formatSessionPreview(messages: PreviewMessages): string {
 				break;
 			}
 			case "bashExecution": {
-				const full = (msg.output ?? "").replace(/\s+/g, " ").trim();
-				const output =
-					full.length > PREVIEW_BASH_OUTPUT_CHARS ? `${full.slice(0, PREVIEW_BASH_OUTPUT_CHARS)}...` : full;
+				const output = previewLine(msg.output ?? "", PREVIEW_BASH_OUTPUT_CHARS);
 				blocks.push(`## bash (exit=${msg.exitCode ?? "?"})\n$ ${msg.command}${output ? `\n${output}` : ""}`);
 				break;
 			}
 			case "compactionSummary":
-				blocks.push(`## compactionSummary\n${msg.summary.trim()}`);
-				break;
 			case "branchSummary":
-				blocks.push(`## branchSummary\n${msg.summary.trim()}`);
+				blocks.push(`## ${msg.role}\n${msg.summary.trim()}`);
 				break;
 			// custom and other roles: skipped (preview-only rendering).
 		}

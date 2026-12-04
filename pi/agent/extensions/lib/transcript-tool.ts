@@ -111,6 +111,24 @@ function sanitizeToolValue(value: unknown, seen = new WeakSet<object>(), depth =
 }
 
 /**
+ * Normalize one recorded result block into a text-only block an observer may
+ * render. Image payloads never reach pi (even `showImages: false` can trigger
+ * Kitty conversion), and every string is sanitized first.
+ */
+function toObserverTextBlock(block: unknown): { type: "text"; text: string } {
+	if (block && typeof block === "object") {
+		const { type, text } = block as { type?: string; text?: unknown };
+		if (type === "image") return { type: "text", text: "[Image — text-only observer]" };
+		if (type === "text") {
+			return { type: "text", text: stripUnsafeTerminalText(String(text ?? "")) };
+		}
+	}
+	const raw =
+		typeof block === "string" ? block : (JSON.stringify(sanitizeToolValue(block)) ?? "");
+	return { type: "text", text: stripUnsafeTerminalText(raw) };
+}
+
+/**
  * Render one recorded tool call as transcript lines. `cwd` is the observed
  * session's own working directory (session header), not this process's: tool
  * renderers resolve relative paths against it.
@@ -143,22 +161,7 @@ export function renderTranscriptTool(
 	component.updateResult(
 		{
 			content: (Array.isArray(content) ? content : content === undefined ? [] : [content]).map(
-				(block) => {
-					// Never hand image payloads to pi (even showImages:false can trigger Kitty conversion).
-					if (block && typeof block === "object" && (block as { type?: string }).type === "image")
-						return { type: "text", text: "[Image — text-only observer]" };
-					if (block && typeof block === "object" && (block as { type?: string }).type === "text")
-						return {
-							type: "text",
-							text: stripUnsafeTerminalText(String((block as { text?: unknown }).text ?? "")),
-						};
-					return {
-						type: "text",
-						text: stripUnsafeTerminalText(
-							typeof block === "string" ? block : (JSON.stringify(sanitizeToolValue(block)) ?? ""),
-						),
-					};
-				},
+				toObserverTextBlock,
 			),
 			details: sanitizeToolValue(data?.details),
 			isError: isError || data?.isError === true,

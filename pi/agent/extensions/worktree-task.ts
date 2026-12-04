@@ -32,6 +32,7 @@ import {
     type TUI,
 } from "@earendil-works/pi-tui";
 import { copyToClipboard } from "./lib/clipboard.ts";
+import { getPiInvocationParts, shellQuote } from "./lib/pi-invocation.ts";
 import { pickSession } from "./lib/session-picker.ts";
 import {
     previewSessionFile,
@@ -217,25 +218,6 @@ interface WorktreeTaskResult {
     finishedAt: number;
 }
 
-function shellQuote(value: string): string {
-    if (value.length === 0) return "''";
-    return `'${value.replace(/'/g, `'"'"'`)}'`;
-}
-
-function getPiInvocationParts(): string[] {
-    const currentScript = process.argv[1];
-    if (currentScript && existsSync(currentScript)) {
-        return [process.execPath, currentScript];
-    }
-
-    const execName = path.basename(process.execPath).toLowerCase();
-    if (!/^(node|bun)(\.exe)?$/.test(execName)) {
-        return [process.execPath];
-    }
-
-    return ["pi"];
-}
-
 function textFromAssistant(message: Record<string, unknown>): string {
     const content = message.content;
     if (typeof content === "string") return content;
@@ -379,6 +361,15 @@ function taskSessionsDir(tasksDir: string): string {
     return path.join(tasksDir, "sessions");
 }
 
+/** Parse JSON text; null when it is not valid JSON. */
+function parseJson<T>(text: string): T | null {
+    try {
+        return JSON.parse(text) as T;
+    } catch {
+        return null;
+    }
+}
+
 /** Latest run's result.json; null when missing, unreadable or not JSON. */
 async function readTaskResult(
     tasksDir: string,
@@ -389,7 +380,7 @@ async function readTaskResult(
             path.join(taskRunDir(tasksDir, alias), "result.json"),
             "utf8",
         );
-        return JSON.parse(raw) as WorktreeTaskResult;
+        return parseJson<WorktreeTaskResult>(raw);
     } catch {
         return null;
     }
@@ -422,17 +413,6 @@ interface CleanOutput {
     worktreePath: string;
     leftoverCount: number;
     leftovers: string[];
-}
-
-// ─── Script Output Parser ─────────────────────────────────────────
-
-/** Parse a script's `--json` stdout; null when the output is not valid JSON. */
-function parseScriptOutput<T>(stdout: string): T | null {
-    try {
-        return JSON.parse(stdout) as T;
-    } catch {
-        return null;
-    }
 }
 
 // ─── Worktree task Facts ──────────────────────────────────────────
@@ -500,17 +480,6 @@ async function taskFactsFor(
 const NO_REPO_ROOT_MESSAGE =
     "Failed to resolve repo root for worktree-task artifacts.";
 
-async function resolveTaskFacts(
-    pi: ExtensionAPI,
-    name: string,
-): Promise<TaskFacts> {
-    const env = await getTasksEnv(pi);
-    if (!env) throw new Error(NO_REPO_ROOT_MESSAGE);
-    // tmux session (per-repo socket, session named worktree-task-<uuid>)
-    const sessions = await listSessionNames(pi, env.socketPath);
-    return taskFactsFor(env, sessions, name);
-}
-
 // ─── UI Select Helpers ────────────────────────────────────────────
 
 /**
@@ -556,8 +525,8 @@ async function selectTask(
     // Map display strings back to facts to avoid parsing.
     const displayToFacts = new Map<string, TaskFacts>();
     for (const task of tasks) {
-        let state: TaskStatus | "running" | undefined = task.taskStatus;
-        if (!state && task.sessionExists) state = "running";
+        const state =
+            task.taskStatus ?? (task.sessionExists ? "running" : undefined);
         const mark = state ? ` (${state})` : "";
         const noSession = task.sessionExists ? "" : " (no session)";
         displayToFacts.set(`${task.name}${mark}${noSession}`, task);
@@ -842,8 +811,7 @@ async function selectSessionAction(
     ctx: ExtensionCommandContext,
     info: SessionInfo,
 ): Promise<SessionAction | null> {
-    const label = sessionDisplayLabel(info);
-    const title = `Action for "${label.length > 40 ? `${label.slice(0, 39)}…` : label}"`;
+    const title = `Action for "${truncateLine(sessionDisplayLabel(info), 40)}"`;
     return showActionMenu<SessionAction>(ctx, title, [
         { value: "preview", label: "Preview" },
         { value: "addToPrompt", label: "Add to prompt" },
@@ -928,6 +896,11 @@ function errorMessage(error: unknown): string {
     return error instanceof Error ? error.message : String(error);
 }
 
+/** `text` cut to `max` chars with a trailing ellipsis; verbatim when it fits. */
+function truncateLine(text: string, max: number): string {
+    return text.length > max ? `${text.slice(0, max - 1)}…` : text;
+}
+
 function formatDuration(
     startedAt: number | undefined,
     finishedAt = Date.now(),
@@ -982,11 +955,8 @@ function formatLogWidgetLines(
     if (status === "failed" && result?.error?.trim()) {
         // One truncated line; the full error lives in result.json / the child session.
         const errorFirstLine = result.error.trim().split("\n")[0] ?? "";
-        const errorLine =
-            errorFirstLine.length > 160
-                ? `${errorFirstLine.slice(0, 159)}…`
-                : errorFirstLine;
-        lines.push([{ text: `  Error: ${errorLine}`, color: "error" }]);
+        const errorText = truncateLine(errorFirstLine, 160);
+        lines.push([{ text: `  Error: ${errorText}`, color: "error" }]);
     }
     if (attachCommand) {
         lines.push([
@@ -1057,7 +1027,8 @@ async function ensureSession(
 
 interface CloseResult {
     name: string;
-    leftoverCount: number;
+    /** null when the shell's report was unreadable: the count is unknown. */
+    leftoverCount: number | null;
     /** First leftover paths (truncated like the shell's own output). */
     leftovers?: string[];
     /** One of at most one: session kill or run-dir removal partially failed. */
@@ -1103,7 +1074,12 @@ async function closeTask(
     opts: { name: string; force?: boolean },
 ): Promise<CloseOutcome> {
     const { name, force = false } = opts;
-    const facts = await resolveTaskFacts(pi, name);
+    // One tasks env for the whole close: it feeds both the fact lookup and
+    // the session kill / run-dir removal below.
+    const env = await getTasksEnv(pi);
+    if (!env) throw new Error(NO_REPO_ROOT_MESSAGE);
+    const sessions = await listSessionNames(pi, env.socketPath);
+    const facts = await taskFactsFor(env, sessions, name);
 
     let cleanOutput: CleanOutput | null = null;
     if (facts.worktree !== undefined) {
@@ -1163,24 +1139,25 @@ async function closeTask(
                 cleanResult.stderr.trim() || "Failed to remove worktree.",
             );
         }
-        cleanOutput = parseScriptOutput<CleanOutput>(cleanResult.stdout);
+        // The worktree is already gone, so an unreadable report must not turn
+        // this into a failure. It must not read as "no leftovers" either: the
+        // count is exactly the fact worth reporting, so it becomes null
+        // (unknown) and formatCloseText says so.
+        cleanOutput = parseJson<CleanOutput>(cleanResult.stdout);
     }
 
     // Kill the session when present; failure is only a warning.
-    const env = await getTasksEnv(pi);
     let sessionWarn: string | undefined;
     if (facts.sessionExists) {
-        if (env) {
-            const killResult = await pi.exec("tmux", [
-                "-S",
-                env.socketPath,
-                "kill-session",
-                "-t",
-                taskSessionName(taskUuid(name)),
-            ]);
-            if (killResult.code !== 0) {
-                sessionWarn = `Cleanup partially failed: tmux session "${name}" could not be killed.`;
-            }
+        const killResult = await pi.exec("tmux", [
+            "-S",
+            env.socketPath,
+            "kill-session",
+            "-t",
+            taskSessionName(taskUuid(name)),
+        ]);
+        if (killResult.code !== 0) {
+            sessionWarn = `Cleanup partially failed: tmux session "${name}" could not be killed.`;
         }
     }
 
@@ -1188,7 +1165,7 @@ async function closeTask(
     // best-effort, skipped when the session kill failed (the child may still
     // be writing result.json there). Failure to delete is only a warning.
     let runDirWarn: string | undefined;
-    if (env && !sessionWarn) {
+    if (!sessionWarn) {
         try {
             await rm(taskRunDir(env.tasksDir, name), {
                 recursive: true,
@@ -1204,7 +1181,7 @@ async function closeTask(
         status: "closed",
         result: {
             name,
-            leftoverCount: cleanOutput?.leftoverCount ?? 0,
+            leftoverCount: cleanOutput?.leftoverCount ?? null,
             leftovers: cleanOutput?.leftovers,
             warning: sessionWarn ?? runDirWarn,
         },
@@ -1213,22 +1190,21 @@ async function closeTask(
 
 function formatCloseText(result: CloseResult): string {
     let msg = `Worktree task "${result.name}" closed.`;
-    if (result.leftoverCount > 0) {
+    if (result.leftoverCount === null) {
+        msg += "\nWarning: the cleanup report could not be read, so leftover files may remain.";
+    } else if (result.leftoverCount > 0) {
         msg += ` Warning: ${result.leftoverCount} leftover file(s):`;
         const shown = result.leftovers?.slice(0, 3) ?? [];
         for (const item of shown) {
-            msg += `
-  ${item}`;
+            msg += `\n  ${item}`;
         }
         const hidden = result.leftoverCount - shown.length;
-        if (hidden > 0) msg += `
-  ...and ${hidden} more`;
+        if (hidden > 0) msg += `\n  ...and ${hidden} more`;
     }
     // Without this line the next dispatch of a reused alias fails with an
     // alias-branch conflict that reads like an unrelated git problem.
     // Hedged: a leftover-dir close means the branch may not exist.
-    msg += `
-Branch "${result.name}" may remain — delete it when done (git branch -D ${result.name}).`;
+    msg += `\nBranch "${result.name}" may remain — delete it when done (git branch -D ${result.name}).`;
     return msg;
 }
 
@@ -1338,7 +1314,7 @@ export async function dispatchWorktreeTask(
         await rollbackRunDir();
         throw new Error(wtResult.stderr.trim() || "worktree.sh open failed");
     }
-    const opened = parseScriptOutput<OpenOutput>(wtResult.stdout);
+    const opened = parseJson<OpenOutput>(wtResult.stdout);
     if (!opened) {
         await rollbackRunDir();
         throw new Error("Failed to parse worktree output");

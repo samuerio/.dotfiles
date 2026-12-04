@@ -8,9 +8,9 @@ function shortenPath(path: string): string {
 }
 
 export default function (pi: ExtensionAPI) {
-  // createReadTool() only exposes the runtime AgentTool and drops its TUI
-  // renderers. Keep the definition so view_image can reuse the read result
-  // renderer, which leaves image attachments to Pi's inline image viewer.
+  // createReadToolDefinition() keeps the TUI renderers that createReadTool()
+  // drops, so view_image can reuse the read result renderer and leave image
+  // attachments to Pi's inline image viewer.
   const readTool = createReadToolDefinition(process.cwd());
 
   pi.registerTool({

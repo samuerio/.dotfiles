@@ -92,6 +92,8 @@ type ExpandResult = { values: number[] } | { error: string };
  */
 function expandField(field: string, index: number): ExpandResult {
     const { min, max } = FIELD_RANGES[index];
+    // dayOfWeek accepts 7 as an alias for Sunday everywhere a number does.
+    const isDow = min === 0 && max === 6;
     const out = new Set<number>();
 
     for (const part of field.split(",")) {
@@ -113,8 +115,7 @@ function expandField(field: string, index: number): ExpandResult {
             const lo = Number.parseInt(rangeMatch[1], 10);
             const hi = Number.parseInt(rangeMatch[2], 10);
             const step = rangeMatch[3] ? Number.parseInt(rangeMatch[3], 10) : 1;
-            // dayOfWeek: accept 7 as Sunday alias in ranges (5-7 → [5,6,0]).
-            const isDow = min === 0 && max === 6;
+            // A range may end at 7 too (5-7 → [5,6,0]).
             const effMax = isDow ? 7 : max;
             if (lo > hi || step < 1 || lo < min || hi > effMax) {
                 return { error: `value out of range (${min}-${max})` };
@@ -130,7 +131,7 @@ function expandField(field: string, index: number): ExpandResult {
 
         if (/^\d+$/.test(part)) {
             let n = Number.parseInt(part, 10);
-            if (min === 0 && max === 6 && n === 7) n = 0;
+            if (isDow && n === 7) n = 0;
             if (n < min || n > max) {
                 return { error: `value out of range (${min}-${max})` };
             }
@@ -314,50 +315,35 @@ export function cronToHuman(expr: string): string {
     // recognizes the `*/1` spelling).
     if (parts.every((part) => part === "*")) return "Every minute";
 
+    // Every shape recognized below is "minute [× hour] inside a wildcard
+    // remainder", so that remainder is tested once.
+    const restWild = dayOfMonth === "*" && month === "*" && dayOfWeek === "*";
+    const minuteDigits = /^\d+$/.test(minute);
+
     const everyMinMatch = /^\*\/(\d+)$/.exec(minute);
-    if (
-        everyMinMatch &&
-        hour === "*" &&
-        dayOfMonth === "*" &&
-        month === "*" &&
-        dayOfWeek === "*"
-    ) {
+    if (everyMinMatch && hour === "*" && restWild) {
         const n = Number.parseInt(everyMinMatch[1], 10);
         return n === 1 ? "Every minute" : `Every ${n} minutes`;
     }
 
-    if (
-        /^\d+$/.test(minute) &&
-        hour === "*" &&
-        dayOfMonth === "*" &&
-        month === "*" &&
-        dayOfWeek === "*"
-    ) {
+    if (minuteDigits && hour === "*" && restWild) {
         const m = Number.parseInt(minute, 10);
         return m === 0 ? "Every hour" : `Every hour at :${m.toString().padStart(2, "0")}`;
     }
 
     const everyHourMatch = /^\*\/(\d+)$/.exec(hour);
-    if (
-        /^\d+$/.test(minute) &&
-        everyHourMatch &&
-        dayOfMonth === "*" &&
-        month === "*" &&
-        dayOfWeek === "*"
-    ) {
+    if (minuteDigits && everyHourMatch && restWild) {
         const n = Number.parseInt(everyHourMatch[1], 10);
         const m = Number.parseInt(minute, 10);
         const suffix = m === 0 ? "" : ` at :${m.toString().padStart(2, "0")}`;
         return n === 1 ? `Every hour${suffix}` : `Every ${n} hours${suffix}`;
     }
 
-    if (!/^\d+$/.test(minute) || !/^\d+$/.test(hour)) return raw;
+    if (!minuteDigits || !/^\d+$/.test(hour)) return raw;
     const m = Number.parseInt(minute, 10);
     const h = Number.parseInt(hour, 10);
 
-    if (dayOfMonth === "*" && month === "*" && dayOfWeek === "*") {
-        return `Every day at ${formatLocalTime(m, h)}`;
-    }
+    if (restWild) return `Every day at ${formatLocalTime(m, h)}`;
     if (dayOfMonth === "*" && month === "*" && /^\d$/.test(dayOfWeek)) {
         const dayIndex = Number.parseInt(dayOfWeek, 10) % 7;
         const dayName = DAY_NAMES[dayIndex];

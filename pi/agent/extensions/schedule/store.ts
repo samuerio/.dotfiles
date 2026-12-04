@@ -87,8 +87,23 @@ export interface AddTaskOptions {
 
 export function getAgentDir(): string {
     const fromEnv = process.env.PI_CODING_AGENT_DIR;
-    if (fromEnv && fromEnv.length > 0) return fromEnv;
+    if (fromEnv && fromEnv.length > 0) return expandTilde(fromEnv);
     return join(homedir(), ".pi", "agent");
+}
+
+/**
+ * `~` and `~/x`, matching how pi resolves the same env var. Without this the
+ * value stays relative, so the TUI (cwd = project) and the crontab tick
+ * (cwd = $HOME) resolve `PI_CODING_AGENT_DIR=~/x` to different directories and
+ * never see each other's tasks. `~user/x` is left alone, as pi leaves it.
+ */
+function expandTilde(value: string): string {
+    if (value === "~") return homedir();
+    if (value.startsWith("~/")) return join(homedir(), value.slice(2));
+    if (process.platform === "win32" && value.startsWith("~\\")) {
+        return join(homedir(), value.slice(2));
+    }
+    return value;
 }
 
 export function getScheduleDir(): string {

@@ -49,32 +49,26 @@ export async function getMergeBase(
     branch: string,
 ): Promise<string | null> {
     try {
-        // First try to get the upstream tracking branch
+        // Resolve against the upstream tracking ref first, the branch itself second.
         const { stdout: upstream, code: upstreamCode } = await pi.exec("git", [
             "rev-parse",
             "--abbrev-ref",
             `${branch}@{upstream}`,
         ]);
+        const refs =
+            upstreamCode === 0 && upstream.trim()
+                ? [upstream.trim(), branch]
+                : [branch];
 
-        if (upstreamCode === 0 && upstream.trim()) {
-            const { stdout: mergeBase, code } = await pi.exec("git", [
+        for (const ref of refs) {
+            const { stdout, code } = await pi.exec("git", [
                 "merge-base",
                 "HEAD",
-                upstream.trim(),
+                ref,
             ]);
-            if (code === 0 && mergeBase.trim()) {
-                return mergeBase.trim();
+            if (code === 0 && stdout.trim()) {
+                return stdout.trim();
             }
-        }
-
-        // Fall back to using the branch directly
-        const { stdout: mergeBase, code } = await pi.exec("git", [
-            "merge-base",
-            "HEAD",
-            branch,
-        ]);
-        if (code === 0 && mergeBase.trim()) {
-            return mergeBase.trim();
         }
 
         return null;
@@ -107,9 +101,9 @@ async function getRecentCommits(
 ): Promise<Array<{ sha: string; title: string }>> {
     const { stdout, code } = await pi.exec("git", [
         "log",
-        `--oneline`,
-        `-n`,
-        `${limit}`,
+        "--oneline",
+        "-n",
+        String(limit),
     ]);
     if (code !== 0) return [];
 
@@ -123,12 +117,22 @@ async function getRecentCommits(
         });
 }
 
+/** `git status --porcelain` lines, or null when git itself fails. */
+async function statusLines(pi: ExtensionAPI): Promise<string[] | null> {
+    const { stdout, code } = await pi.exec("git", ["status", "--porcelain"]);
+    if (code !== 0) return null;
+    return stdout
+        .trim()
+        .split("\n")
+        .filter((line) => line.trim());
+}
+
 /**
  * Check if there are uncommitted changes (staged, unstaged, or untracked)
  */
 async function hasUncommittedChanges(pi: ExtensionAPI): Promise<boolean> {
-    const { stdout, code } = await pi.exec("git", ["status", "--porcelain"]);
-    return code === 0 && stdout.trim().length > 0;
+    const lines = await statusLines(pi);
+    return lines !== null && lines.length > 0;
 }
 
 /**
@@ -136,17 +140,9 @@ async function hasUncommittedChanges(pi: ExtensionAPI): Promise<boolean> {
  * (staged or unstaged changes to tracked files - untracked files are fine)
  */
 async function hasPendingChanges(pi: ExtensionAPI): Promise<boolean> {
-    // Check for staged or unstaged changes to tracked files
-    const { stdout, code } = await pi.exec("git", ["status", "--porcelain"]);
-    if (code !== 0) return false;
-
-    // Filter out untracked files (lines starting with ??)
-    const lines = stdout
-        .trim()
-        .split("\n")
-        .filter((line) => line.trim());
-    const trackedChanges = lines.filter((line) => !line.startsWith("??"));
-    return trackedChanges.length > 0;
+    const lines = await statusLines(pi);
+    // Untracked files ("??") are fine; only tracked-file changes block a switch.
+    return lines !== null && lines.some((line) => !line.startsWith("??"));
 }
 
 type WorktreeEntry = {
@@ -611,54 +607,28 @@ async function getSmartDefault(pi: ExtensionAPI): Promise<
 }
 
 /**
- * Show branch selector for base branch review
+ * Filterable single-choice picker shared by the branch and commit selectors:
+ * title, filter input, list, hint line and the close frame. `resolve` maps the
+ * selected item value to the result, or null when it no longer resolves.
  */
-async function showBranchSelector(
-    pi: ExtensionAPI,
+async function showFilteredPicker<T>(
     ctx: ExtensionContext,
-): Promise<ReviewTarget | null> {
-    const branches = await getLocalBranches(pi);
-    const currentBranch = await getCurrentBranch(pi);
-    const defaultBranch = await getDefaultBranch(pi);
-
-    // Never offer the current branch as a base branch (reviewing against itself is meaningless).
-    const candidateBranches = currentBranch
-        ? branches.filter((b) => b !== currentBranch)
-        : branches;
-
-    if (candidateBranches.length === 0) {
-        ctx.ui.notify(
-            currentBranch
-                ? `No other branches found (current branch: ${currentBranch})`
-                : "No branches found",
-            "error",
-        );
-        return null;
-    }
-
-    // Sort branches with default branch first
-    const sortedBranches = candidateBranches.sort((a, b) => {
-        if (a === defaultBranch) return -1;
-        if (b === defaultBranch) return 1;
-        return a.localeCompare(b);
-    });
-
-    const items: SelectItem[] = sortedBranches.map((branch) => ({
-        value: branch,
-        label: branch,
-        description: branch === defaultBranch ? "(default)" : "",
-    }));
-
-    const result = await ctx.ui.custom<string | null>(
+    options: {
+        title: string;
+        emptyLabel: string;
+        items: SelectItem[];
+        resolve: (value: string) => T | null;
+    },
+): Promise<T | null> {
+    const { title, emptyLabel, items, resolve } = options;
+    const picked = await ctx.ui.custom<string | null>(
         (tui, theme, keybindings, done) => {
             const container = new Container();
             container.addChild(
                 new DynamicBorder((str) => theme.fg("accent", str)),
             );
             container.addChild(
-                new Text(
-                    theme.fg("accent", theme.bold("Select base branch")),
-                ),
+                new Text(theme.fg("accent", theme.bold(title))),
             );
 
             const searchInput = new Input();
@@ -686,9 +656,7 @@ async function showBranchSelector(
                 listContainer.clear();
                 if (filteredItems.length === 0) {
                     listContainer.addChild(
-                        new Text(
-                            theme.fg("warning", "  No matching branches"),
-                        ),
+                        new Text(theme.fg("warning", emptyLabel)),
                     );
                     selectList = null;
                     return;
@@ -759,8 +727,54 @@ async function showBranchSelector(
         },
     );
 
-    if (!result) return null;
-    return { type: "baseBranch", branch: result };
+    return picked === null ? null : resolve(picked);
+}
+
+/**
+ * Show branch selector for base branch review
+ */
+async function showBranchSelector(
+    pi: ExtensionAPI,
+    ctx: ExtensionContext,
+): Promise<ReviewTarget | null> {
+    const branches = await getLocalBranches(pi);
+    const currentBranch = await getCurrentBranch(pi);
+    const defaultBranch = await getDefaultBranch(pi);
+
+    // Never offer the current branch as a base branch (reviewing against itself is meaningless).
+    const candidateBranches = currentBranch
+        ? branches.filter((b) => b !== currentBranch)
+        : branches;
+
+    if (candidateBranches.length === 0) {
+        ctx.ui.notify(
+            currentBranch
+                ? `No other branches found (current branch: ${currentBranch})`
+                : "No branches found",
+            "error",
+        );
+        return null;
+    }
+
+    // Sort branches with default branch first
+    const sortedBranches = candidateBranches.sort((a, b) => {
+        if (a === defaultBranch) return -1;
+        if (b === defaultBranch) return 1;
+        return a.localeCompare(b);
+    });
+
+    const items: SelectItem[] = sortedBranches.map((branch) => ({
+        value: branch,
+        label: branch,
+        description: branch === defaultBranch ? "(default)" : "",
+    }));
+
+    return showFilteredPicker<ReviewTarget>(ctx, {
+        title: "Select base branch",
+        emptyLabel: "  No matching branches",
+        items,
+        resolve: (branch) => ({ type: "baseBranch", branch }),
+    });
 }
 
 /**
@@ -783,124 +797,17 @@ async function showCommitSelector(
         description: "",
     }));
 
-    const result = await ctx.ui.custom<{
-        sha: string;
-        title: string;
-    } | null>((tui, theme, keybindings, done) => {
-        const container = new Container();
-        container.addChild(
-            new DynamicBorder((str) => theme.fg("accent", str)),
-        );
-        container.addChild(
-            new Text(
-                theme.fg("accent", theme.bold("Select commit to review")),
-            ),
-        );
-
-        const searchInput = new Input();
-        container.addChild(searchInput);
-        container.addChild(new Spacer(1));
-
-        const listContainer = new Container();
-        container.addChild(listContainer);
-        container.addChild(
-            new Text(
-                theme.fg(
-                    "dim",
-                    "Type to filter • enter to select • esc to cancel",
-                ),
-            ),
-        );
-        container.addChild(
-            new DynamicBorder((str) => theme.fg("accent", str)),
-        );
-
-        let filteredItems = items;
-        let selectList: SelectList | null = null;
-
-        const updateList = () => {
-            listContainer.clear();
-            if (filteredItems.length === 0) {
-                listContainer.addChild(
-                    new Text(theme.fg("warning", "  No matching commits")),
-                );
-                selectList = null;
-                return;
-            }
-
-            selectList = new SelectList(
-                filteredItems,
-                Math.min(filteredItems.length, 10),
-                {
-                    selectedPrefix: (text) => theme.fg("accent", text),
-                    selectedText: (text) => theme.fg("accent", text),
-                    description: (text) => theme.fg("muted", text),
-                    scrollInfo: (text) => theme.fg("dim", text),
-                    noMatch: (text) => theme.fg("warning", text),
-                },
-            );
-
-            selectList.onSelect = (item) => {
-                const commit = commits.find((c) => c.sha === item.value);
-                if (commit) {
-                    done(commit);
-                } else {
-                    done(null);
-                }
-            };
-            selectList.onCancel = () => done(null);
-            listContainer.addChild(selectList);
-        };
-
-        const applyFilter = () => {
-            const query = searchInput.getValue();
-            filteredItems = query
-                ? fuzzyFilter(
-                      items,
-                      query,
-                      (item) =>
-                          `${item.label} ${item.value} ${item.description ?? ""}`,
-                  )
-                : items;
-            updateList();
-        };
-
-        applyFilter();
-
-        return {
-            render(width: number) {
-                return container.render(width);
-            },
-            invalidate() {
-                container.invalidate();
-            },
-            handleInput(data: string) {
-                if (
-                    keybindings.matches(data, "tui.select.up") ||
-                    keybindings.matches(data, "tui.select.down") ||
-                    keybindings.matches(data, "tui.select.confirm") ||
-                    keybindings.matches(data, "tui.select.cancel")
-                ) {
-                    if (selectList) {
-                        selectList.handleInput(data);
-                    } else if (
-                        keybindings.matches(data, "tui.select.cancel")
-                    ) {
-                        done(null);
-                    }
-                    tui.requestRender();
-                    return;
-                }
-
-                searchInput.handleInput(data);
-                applyFilter();
-                tui.requestRender();
-            },
-        };
+    return showFilteredPicker<ReviewTarget>(ctx, {
+        title: "Select commit to review",
+        emptyLabel: "  No matching commits",
+        items,
+        resolve: (sha) => {
+            const commit = commits.find((c) => c.sha === sha);
+            return commit
+                ? { type: "commit", sha: commit.sha, title: commit.title }
+                : null;
+        },
     });
-
-    if (!result) return null;
-    return { type: "commit", sha: result.sha, title: result.title };
 }
 
 function parseReviewPaths(value: string): string[] {
@@ -929,13 +836,14 @@ async function showFolderInput(
 }
 
 /**
- * Show PR input and handle checkout
+ * Prompt for a PR reference, then check it out. The early pending-changes
+ * check keeps the user from typing a ref for a checkout that cannot happen;
+ * handlePrCheckout re-checks for the same reason (state may change meanwhile).
  */
 async function showPrInput(
     pi: ExtensionAPI,
     ctx: ExtensionContext,
 ): Promise<ReviewTarget | null> {
-    // First check for pending changes that would prevent branch switching
     if (await hasPendingChanges(pi)) {
         ctx.ui.notify(
             "Cannot checkout PR: you have uncommitted changes. Please commit or stash them first.",
@@ -944,67 +852,13 @@ async function showPrInput(
         return null;
     }
 
-    // Get PR reference from user
     const prRef = await ctx.ui.editor(
         "Enter PR number or URL (e.g. 123 or https://github.com/owner/repo/pull/123):",
         "",
     );
-
     if (!prRef?.trim()) return null;
 
-    const prNumber = parsePrReference(prRef);
-    if (!prNumber) {
-        ctx.ui.notify(
-            "Invalid PR reference. Enter a number or GitHub PR URL.",
-            "error",
-        );
-        return null;
-    }
-
-    // Get PR info from GitHub
-    ctx.ui.notify(`Fetching PR #${prNumber} info...`, "info");
-    const prInfo = await getPrInfo(pi, prNumber);
-
-    if (!prInfo) {
-        ctx.ui.notify(
-            `Could not find PR #${prNumber}. Make sure gh is authenticated and the PR exists.`,
-            "error",
-        );
-        return null;
-    }
-
-    // Check again for pending changes (in case something changed)
-    if (await hasPendingChanges(pi)) {
-        ctx.ui.notify(
-            "Cannot checkout PR: you have uncommitted changes. Please commit or stash them first.",
-            "error",
-        );
-        return null;
-    }
-
-    // Checkout the PR
-    ctx.ui.notify(`Checking out PR #${prNumber}...`, "info");
-    const checkoutResult = await checkoutPr(pi, prNumber);
-
-    if (!checkoutResult.success) {
-        ctx.ui.notify(
-            `Failed to checkout PR: ${checkoutResult.error}`,
-            "error",
-        );
-        return null;
-    }
-
-    ctx.ui.notify(
-        `Checked out PR #${prNumber} (${prInfo.headBranch})`,
-        "info",
-    );
-
-    return {
-        type: "pullRequest",
-        prNumber,
-        baseBranch: prInfo.baseBranch,
-        title: prInfo.title,
-    };
+    return handlePrCheckout(pi, ctx, prRef);
 }
 
 /** Extra selector item appended after the preset items (e.g. a mode toggle). */
@@ -1211,7 +1065,6 @@ export async function handlePrCheckout(
     ctx: ExtensionContext,
     ref: string,
 ): Promise<ReviewTarget | null> {
-    // First check for pending changes
     if (await hasPendingChanges(pi)) {
         ctx.ui.notify(
             "Cannot checkout PR: you have uncommitted changes. Please commit or stash them first.",
@@ -1229,7 +1082,6 @@ export async function handlePrCheckout(
         return null;
     }
 
-    // Get PR info
     ctx.ui.notify(`Fetching PR #${prNumber} info...`, "info");
     const prInfo = await getPrInfo(pi, prNumber);
 
@@ -1241,7 +1093,6 @@ export async function handlePrCheckout(
         return null;
     }
 
-    // Checkout the PR
     ctx.ui.notify(`Checking out PR #${prNumber}...`, "info");
     const checkoutResult = await checkoutPr(pi, prNumber);
 
@@ -1424,13 +1275,12 @@ export async function resolveReviewTarget(
         selectTarget: (ctx: ExtensionContext) => Promise<ReviewTarget | null>;
     },
 ): Promise<ResolveReviewTargetResult> {
-    // Check if we're in a git repository
     const { code } = await pi.exec("git", ["rev-parse", "--git-dir"]);
     if (code !== 0) {
         ctx.ui.notify("Not a git repository", "error");
         return { status: "error" };
     }
-    // Try to parse direct arguments
+
     const parsed = parseTargetArgs(args);
     if (parsed.error) {
         ctx.ui.notify(parsed.error, "error");
@@ -1439,21 +1289,18 @@ export async function resolveReviewTarget(
     const extraInstruction = parsed.extraInstruction?.trim() || undefined;
     let target: ReviewTarget | null = null;
     let fromSelector = false;
-    if (parsed.target) {
-        if (parsed.target.type === "pr") {
-            // Handle PR checkout (async operation)
-            target = await handlePrCheckout(pi, ctx, parsed.target.ref);
-            if (!target) {
-                ctx.ui.notify(
-                    `PR ${opts.commandLabel} review failed. Returning to review menu.`,
-                    "warning",
-                );
-            }
-        } else {
-            target = parsed.target;
+    if (parsed.target?.type === "pr") {
+        target = await handlePrCheckout(pi, ctx, parsed.target.ref);
+        if (!target) {
+            ctx.ui.notify(
+                `PR ${opts.commandLabel} review failed. Returning to review menu.`,
+                "warning",
+            );
         }
+    } else if (parsed.target) {
+        target = parsed.target;
     }
-    // If no args or invalid args, show selector
+    // Invalid, missing and failed-PR arguments all fall back to the selector.
     if (!target) {
         fromSelector = true;
         target = await opts.selectTarget(ctx);
@@ -1468,8 +1315,7 @@ export async function resolveReviewTarget(
     // selector path it re-opens the selector (so the worktree picker
     // re-appears if "uncommitted" is chosen again), from direct args it
     // cancels the whole command.
-    while (true) {
-        if (target.type !== "uncommitted") break;
+    while (target.type === "uncommitted") {
         const applied = await applyUncommittedWorktree(pi, ctx, target);
         if (applied.status === "ok") {
             target = applied.target;

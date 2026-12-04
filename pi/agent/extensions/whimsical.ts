@@ -1,6 +1,6 @@
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 
-const messages = [
+const MESSAGES = [
     // Short
     "Schlepping...",
     "Combobulating...",
@@ -460,7 +460,7 @@ const messages = [
 ];
 
 function pickRandom(): string {
-    return messages[Math.floor(Math.random() * messages.length)];
+    return MESSAGES[Math.floor(Math.random() * MESSAGES.length)];
 }
 
 export default function (pi: ExtensionAPI) {
