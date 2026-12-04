@@ -825,10 +825,10 @@ function finiteNumber(value: unknown): number {
 	return typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : 0;
 }
 
-export const COMMAND_NAME = "cache-hit-monitor";
+export const COMMAND_NAME = "cache-monitor";
 export const WIDGET_KEY = COMMAND_NAME;
 
-export default function cacheHitMonitor(pi: ExtensionAPI): void {
+export default function cacheMonitor(pi: ExtensionAPI): void {
 	let activeSession: ExtensionContext["sessionManager"] | undefined;
 	let finalizedSamples: CacheSample[] = [];
 	let summaryRecords: CacheUsageRecord[] = [];
@@ -914,7 +914,7 @@ export default function cacheHitMonitor(pi: ExtensionAPI): void {
 			visible = !visible;
 			if (visible) publish(ctx);
 			else clearWidget(ctx);
-			ctx.ui.notify(`Cache hit monitor ${visible ? "shown" : "hidden"}.`, "info");
+			ctx.ui.notify(`Cache monitor ${visible ? "shown" : "hidden"}.`, "info");
 		},
 	});
 

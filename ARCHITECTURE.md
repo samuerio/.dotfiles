@@ -42,7 +42,7 @@ TUI 工具与编辑（`view-image`、`files`、
 `viewer`（show_markdown 工具 + /view 命令：全终端滚动 markdown 阅读器）、`copy-session`（/copy-session
 [--id|--path]：复制当前会话 id 或 session JSONL 路径，参数解析刻意严格）、`explain`（/explain：动作提示词
 自 agents/skills/explain 迁移内嵌））、compaction 路由（`compact-worker`：/compact、自动阈值与溢出恢复的
-摘要改用 worker 模型，任何失败回落默认路径，绝不取消）、监控与装饰（`cache-hit-monitor`、`notify`、`whimsical`、`inline`）。
+摘要改用 worker 模型，任何失败回落默认路径，绝不取消）、监控与装饰（`cache-monitor`、`notify`、`whimsical`、`inline`）。
 依赖 pi 运行时库 `@earendil-works/pi-coding-agent`、
 `pi-tui`、`pi-ai`。子代理能力由 submodule `subagent-manager/`（npm 包 pi-subagent-manager：
 `task`/`finder`/`oracle`/`librarian` 四工具的并行派发、监视与 steer）提供，配套 `librarian/` 目录存放
