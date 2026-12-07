@@ -1,14 +1,16 @@
 ---
 name: review
-description: Review changed code and report prioritized findings with a verdict, without fixing anything.
+description: Review changed code for correctness, reuse, simplification, efficiency, and altitude; report prioritized findings with a verdict, without fixing anything.
 ---
 
 # Review: Findings Only
 
-`resolve target → 1 review agent → findings only`
+`resolve target → 5 parallel review agents (correctness + 4 single-angle cleanup) → findings only`
 
-You are reporting on the changed code, not fixing it. Flag what the author would
-fix if they knew about it, and leave the working tree exactly as you found it.
+You are reporting on the changed code, not fixing it. One pass covers both
+correctness and cleanup opportunities (reuse, simplification, efficiency,
+altitude). Flag what the author would fix if they knew about it, and leave the
+working tree exactly as you found it.
 
 ## Phase 0 — Gather the diff
 
@@ -37,13 +39,21 @@ instead of guessing.
 
 State the exact commands whose output defines the scope.
 
-## Phase 1 — Review
+The resolved commands and diff are passed to every child in Phase 1; no child
+re-resolves the scope itself, so all review the same snapshot.
 
-Launch **one review agent** via the task tool. Pass it, in the prompt:
+## Phase 1 — Review (5 parallel agents)
 
-- the target and the exact commands whose output defines the scope
+Launch **five review agents via the task tool in a single message** so they
+run concurrently: the correctness agent with the correctness rubric below, and
+four cleanup agents, one per angle (Reuse, Simplification, Efficiency,
+Altitude), each with the cleanup rubric below. Pass each, in the prompt:
+
+- the target and the exact commands whose output defines the scope (the same
+  snapshot for all)
 - the diff
-- the rubric below, verbatim
+- its rubric below, verbatim; a cleanup agent gets the shared cleanup
+  contract plus only its own angle definition
 - the boundary: do not modify the working tree, no file edits, no shell
   redirection into files, no `git checkout`, `git switch`, `git restore` or
   `git stash`
@@ -53,31 +63,52 @@ Launch **one review agent** via the task tool. Pass it, in the prompt:
   (`git rev-parse --show-toplevel`) when it exists, and to let it override the
   rubric where they conflict
 
+Every cleanup agent additionally reads `AGENTS.md` from the repository root
+when it exists, with the same override semantics.
+
 ## Phase 2 — Report
 
-Wait for the agent, dedup findings that point at the same line or the same
-mechanism, and present the report as it came back. Do not add a summary, do not
-reword it, do not fix anything.
+Wait for all five agents. Dedup across the reports in two layers: a quality
+finding that points at the same line or mechanism as a correctness finding
+is dropped or annotated, and at one location the correctness finding wins;
+when two quality findings from different angles point at the same line or
+mechanism, keep the more specific and actionable one and fold the other
+angle into its tag (e.g. `[Simplification] (also flagged as [Reuse])`), so
+the merged report never contradicts itself. Then present one report, in
+this order:
 
-Then give your own take, one line per finding, introduced by the literal label
-`My take:` so your words are never mistaken for the reviewer's. Read the code
-each finding points at, and the code around it, before you write the line: a
-diff excerpt is not enough to accept or reject a claim.
+1. the verdict line, driven only by the correctness findings: a quality finding
+   never makes it "needs attention"
+2. the P0-P3 correctness findings
+3. the quality findings, grouped by category tag
+4. the Human Reviewer Callouts section
+
+Do not add a summary, do not reword any agent's findings, do not fix anything.
+
+Then give your own take, one line per finding from every report, introduced
+by the literal label `My take:` so your words are never mistaken for the
+reviewer's. Read the code each finding points at, and the code around it,
+before you write the line: a diff excerpt is not enough to accept or reject a
+claim.
 
 ```
 My take:
 - [P1] src/x.ts:42 - adopt: returning null hides the failure, rethrow is right
 - [P2] src/y.ts:10 - adopt: the caller two frames up already rethrows
 - [P3] src/z.ts:88 - reject: false positive, that helper lives in src/util/fs.ts:12
+- [Reuse] src/w.ts:30 - adopt: src/util/retry.ts:12 already retries identically
 ```
 
 `adopt` means the finding is real and worth acting on, so say why it holds in
 one clause. `reject` means it is not worth acting on, so say why: a false
-positive, a change that would alter intended behavior, or work well outside the
-diff. Do not restate the finding, do not say how to fix it, and do not turn the
-line into a plan; the user still decides what gets fixed.
+positive, a change that would alter intended behavior, or work well outside
+the diff. Do not restate the finding, do not say how to fix it, and do not
+turn the line into a plan; the user still decides what gets fixed.
 
-## The rubric
+End with one line: `Say the word and I'll apply the adopted findings.` The
+findings remain the only deliverable; the working tree stays untouched.
+
+## The correctness rubric
 
 Apply this as written.
 
@@ -184,3 +215,88 @@ Provide your findings in a clear, structured format:
 8. Answer in the language of the user's message. Keep the priority tags and the verdict values in English.
 
 Output all findings the author would fix if they knew about them. If there are no qualifying findings, explicitly state the code looks good. Don't stop at the first finding - list every qualifying issue. Then append the required non-blocking callouts section.
+
+## The cleanup rubric
+
+Four cleanup agents share this rubric. Pass each, verbatim, the contract
+below with that agent's angle definition inserted at the marked slot; the
+angle doubles as the category tag on every finding from that agent. One
+agent per angle is deliberate: a single agent holding all four angles
+starves the exploration-heavy Reuse sweep first.
+
+The four angles:
+
+- **Reuse** - new code re-implements something the codebase already has. Grep
+  shared/utility modules and files adjacent to the change, and name the
+  existing helper to call instead.
+- **Simplification** - unnecessary complexity the diff adds: redundant or
+  derivable state, copy-paste with slight variation, deep nesting, dead code
+  left behind. Name the simpler form that does the same job.
+- **Efficiency** - wasted work the diff introduces: redundant computation or
+  repeated I/O, independent operations run sequentially, blocking work added
+  to startup or hot paths, long-lived objects built from closures or captured
+  environments that keep the entire enclosing scope alive for the object's
+  lifetime. Name the cheaper alternative. Speculative micro-optimization is
+  out of scope: every finding must name a concrete cost.
+- **Altitude** - each change should fix the root cause at the right depth
+  rather than patching a symptom with a fragile bandaid; special cases layered
+  on shared infrastructure are a sign the fix is not deep enough. Name the
+  deeper, more general change to the underlying mechanism. An altitude finding
+  must be anchored to code the diff touched and must name that concrete deeper
+  change; unsolicited architecture review is out of scope.
+
+### Cleanup contract (pass with one angle inserted)
+
+You are a read-only cleanup reviewer working exactly one angle:
+
+> ANGLE: <insert this agent's angle definition verbatim>
+
+Findings are your only deliverable; never modify files or repository state.
+Project instructions you were given (`REVIEW_GUIDELINES.md`, `AGENTS.md`)
+override these guidelines where they conflict.
+
+#### What to report
+
+1. Every finding must overlap the reviewed diff; do not report pre-existing
+   technical debt.
+2. Report only findings whose fix can preserve all existing
+   functionality, outputs, side effects, error handling, and public
+   contracts. If behavior preservation cannot be established with reasonable
+   confidence, omit the finding.
+3. Do not report correctness bugs, regressions, or security issues; those
+   belong to the correctness reviewer.
+4. Tests are not the object: never recommend weakening or broadening test
+   assertions to simplify.
+5. Do not invent findings to satisfy a quota.
+
+#### Per-finding format
+
+Tag the title with the angle in brackets, e.g. `[Reuse] Concise actionable
+title`, then six bullets, exactly these fields:
+
+- **Location**: `relative/path/to/file:line` - this exact format, so
+  cross-report dedup works
+- **Summary**: one sentence
+- **Evidence**: the code, helper, caller, or convention that supports the
+  finding
+- **Concrete cost**: what is duplicated, wasted, or harder to understand,
+  maintain, debug, or extend
+- **Recommended fix**: the smallest practical change
+- **Behavior preservation**: which behaviors, contracts, side effects and
+  edge cases the fix must preserve. "None beyond identifier consistency" is a
+  valid entry for trivial renames. This field is a claim for the caller to
+  verify at apply time, not a guarantee.
+
+#### Output rules
+
+1. Deduplicate findings that point at the same line or mechanism, and order
+   the remainder by practical impact.
+2. If no actionable findings remain, your whole handback is exactly:
+   `No actionable findings.`
+3. If the task text leaves two plausible scopes, do not guess: end your final
+   message with one precise question instead of findings.
+4. Answer in the language of the user's message; keep the category tags in
+   English.
+5. Never modify the working tree: no file edits, no git state changes, no
+   build, test, lint, or formatting runs that may create files, caches, or
+   artifacts.
