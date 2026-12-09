@@ -1,6 +1,6 @@
 ---
 name: review
-description: Review changed code for correctness and cleanup opportunities (reuse, simplification, efficiency, altitude); report prioritized findings with a verdict, without fixing anything.
+description: Review changed code for correctness, cleanup opportunities and broken project rules (reuse, simplification, efficiency, altitude, conventions); report prioritized findings with a verdict, without fixing anything.
 ---
 
 # Review: Findings Only
@@ -19,8 +19,9 @@ Read the user's wording for an intensity signal:
 - medium (default; no intensity signal): one `reviewer_spawn`; one
   `simplifier_spawn` without `angle`.
 - high (the user asks for a thorough, full, or careful pass, phrased in
-  their own language): one `reviewer_spawn`; four `simplifier_spawn`
-  calls, one per `angle` (reuse, simplification, efficiency, altitude).
+  their own language): one `reviewer_spawn`; five `simplifier_spawn`
+  calls, one per `angle` (reuse, simplification, efficiency, altitude,
+  conventions).
 
 ## Resolve the target
 
@@ -49,14 +50,15 @@ has completed.
 
 ## Report
 
-Dedup across the reports in two layers: a quality finding that points at the
-same line or mechanism as a correctness finding is annotated in place, with
-the correctness finding winning at that location; when two quality findings
-from different angles point at the same line or mechanism, keep the more
-specific and actionable one and fold the other angle into its tag (e.g.
-`[Simplification] (also flagged as [Reuse])`), so the merged report never
-contradicts itself. Then present one report under a headline line naming
-the mode and the resolved target, in this order:
+Dedup by mechanism, never by line: two findings at the same location that
+describe different failure mechanisms stay separate. Two layers: a quality
+finding that shares a mechanism with a correctness finding is annotated in
+place, with the correctness finding winning; when two quality findings from
+different angles share a mechanism, keep the more specific and actionable one
+and fold the other angle into its tag (e.g. `[Simplification] (also flagged as
+[Reuse])`), so the merged report never contradicts itself. Then present one
+report under a headline line naming the mode and the resolved target, in this
+order:
 
 1. the verdict line, driven only by the correctness findings: a quality
    finding never makes it "needs attention"
@@ -83,7 +85,11 @@ My take:
 `adopt` means the finding is real and worth acting on, so say why it holds in
 one clause. `reject` means it is not worth acting on, so say why: a false
 positive, a change that would alter intended behavior, or work well outside
-the diff. Do not restate the finding, do not say how to fix it, and do not
-turn the line into a plan; the user still decides what gets fixed.
+the diff. A reject must cite the code that proves it (a guard the finding
+missed, a caller that already handles the case, where the helper actually
+lives); never reject because the trigger depends on runtime state, looks
+unlikely, or needs a specific input. Do not restate the finding, do not say
+how to fix it, and do not turn the line into a plan; the user still decides
+what gets fixed.
 
 End with one line: `Say the word and I'll apply the adopted findings.`
