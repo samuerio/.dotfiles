@@ -2,4 +2,4 @@
 description: simplify
 ---
 
-$ARGUMENTS; Could you help me merge and simplify it?
+$ARGUMENTS; 有没可以合并精简的地方呢？
