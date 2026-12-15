@@ -21,7 +21,6 @@ import { spawn } from "node:child_process";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
-import { fileURLToPath } from "node:url";
 import type { AgentToolResult } from "@earendil-works/pi-agent-core";
 import type { Message } from "@earendil-works/pi-ai";
 import {
@@ -910,14 +909,13 @@ IMPORTANT: Only your last message is returned to the main agent and displayed to
 	skills: [],
 };
 
-// ─── librarian ─── external repositories; ships the `librarian` skill ───
+// ─── librarian ─── external repositories; legacy entry, no skill reaches the child ───
 
-// The only subagent with a resource dir: the `librarian` skill lives next to
-// this file under `librarian/skills/librarian`, resolved at module load and
-// passed to the child as an explicit `--skill <path>` allowlist entry. This
-// file must stay directly under `extensions/` for that path to hold.
-const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const LIBRARIAN_SKILL_DIR = path.join(__dirname, "librarian", "skills", "librarian");
+// Legacy leftover: this file is deprecated and nothing loads it. The spawn path
+// always passes `--no-skills` (only explicit `--skill <path>` entries survive it)
+// and `skills: []` supplies none, so this child runs with no skills at all. The
+// librarian capability now lives in subagent-manager's librarian spec, which owns
+// the `checkout.sh` skill.
 
 const LIBRARIAN_DESCRIPTION = `The Librarian is a codebase-understanding subagent for repositories outside the local workspace.
 
@@ -1029,7 +1027,7 @@ file:///home/alice/.cache/checkouts/github.com/foo_org/bar_repo/src/test.py#L32-
 	model: "opencode-go/deepseek-v4-flash",
 	thinking: "medium",
 	tools: ["read", "bash"],
-	skills: [LIBRARIAN_SKILL_DIR],
+	skills: [],
 };
 
 export default function (pi: ExtensionAPI) {

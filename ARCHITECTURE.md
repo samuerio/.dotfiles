@@ -45,8 +45,8 @@ TUI 工具与编辑（`view-image`、`files`、
 摘要改用 worker 模型，任何失败回落默认路径，绝不取消）、监控与装饰（`cache-monitor`、`notify`、`whimsical`、`inline`）。
 依赖 pi 运行时库 `@earendil-works/pi-coding-agent`、
 `pi-tui`、`pi-ai`。子代理能力由 submodule `subagent-manager/`（npm 包 pi-subagent-manager：
-`task`/`finder`/`oracle`/`librarian` 四工具的并行派发、监视与 steer）提供，配套 `librarian/` 目录存放
-librarian 子代理专用 skill（远程仓库缓存 checkout 到 ~/.cache/checkouts）；
+`task`/`finder`/`oracle`/`librarian` 四工具的并行派发、监视与 steer）提供，自身不随包附带任何 skill
+资源：`librarian` 子代理按名继承 `agents/skills/librarian/`（远程仓库缓存 checkout 到 ~/.cache/checkouts）；
 `subagents.ts`、`prompt-editor.ts`、`context.ts` 已移入 `deprecated/`，不再被加载。session 工具
 （`read-session.ts`：read_session、read_session_compaction、read_session_entry 三件套，只读解析 session
 JSONL；`session-search/`：会话检索与归档这一件事的两半，一个扩展（`index.ts` 只做组合与端口接线）——
@@ -148,8 +148,9 @@ agent 全局设置（不再使用 `packages` 声明第三方扩展包，`package
 ### `agents/skills/`
 
 可复用 AI agent 技能库。每个 skill 是自包含目录，包含 `SKILL.md` 说明文档与可选的辅助脚本（Shell/JS/Python）。
-被 agent 框架按需加载，提供 tmux 控制、浏览器自动化、K 线图表生成、提交工作流、架构文档生成、
-Obsidian 笔记管理、数据库查询、定时任务管理等垂直能力。技能组合方式是在 SKILL.md 中指示先加载另一技能。
+被 agent 框架按需加载（经 `~/.agents -> agents/` 软链成为 `~/.agents/skills`，主会话与子代理共用同一份），
+提供 tmux 控制、浏览器自动化、K 线图表生成、提交工作流、架构文档生成、Obsidian 笔记管理、数据库查询、
+定时任务管理、远程仓库缓存 checkout（`librarian/`）等垂直能力。技能组合方式是在 SKILL.md 中指示先加载另一技能。
 
 **API Boundary:** SKILL.md 是技能的唯一公开接口；脚本实现细节对调用方不可见。
 
