@@ -64,8 +64,6 @@ const BTW_SUMMARY_PROMPT =
 
 const BTW_DENY_TEXT = "BTW side questions cannot use tools. Answer directly from the conversation context.";
 
-/** Defense in depth: the guard's tool_call handler blocks and terminates first;
- * if a custom tool still reached execution, it fails closed with the denial. */
 const denySideToolExecute: ToolDefinition["execute"] = async () => ({
 	content: [{ type: "text", text: BTW_DENY_TEXT }],
 	details: {},
@@ -359,9 +357,7 @@ function renderThreadItem(item: BtwDetails, theme: BtwTheme, width: number, tool
 	}
 	const contentWidth = Math.max(1, width - 2);
 	// Agent-manager semantics: detail cycles affect only thinking and tool boxes;
-	// question/answer text renders full at every level. Tool snapshots are
-	// immutable, so identity is a sufficient key; cycleTranscriptDetail() drops
-	// this cache when the detail level changes.
+	// question/answer text renders full at every level.
 	const lines: string[] = [
 		...questionToLines(item.question, width, theme),
 		...indentBody([
@@ -446,9 +442,6 @@ function renderToolInfos(toolCalls: ToolCallInfo[], width: number): string[] {
 			lines: rendered,
 		});
 	}
-	// No per-paint eviction: each thread item renders its own tool boxes, so a
-	// sweep here would discard boxes another item just cached on the same paint.
-	// resetPendingTurn() and cycleTranscriptDetail() own the invalidation.
 	return lines;
 }
 
@@ -523,8 +516,6 @@ function resetPendingTurn(): void {
 function buildThreadSeedMessages(ctx: ExtensionContext, thread: BtwDetails[]): Message[] {
 	const seed: Message[] = [];
 	for (const item of thread) {
-		// Wrapped like the live turns were, so a recreated side session replays
-		// the same request bytes its earlier turns actually sent.
 		seed.push(
 			{
 				role: "user",
@@ -681,9 +672,6 @@ class BtwOverlay extends Container implements Focusable {
 		this.onSubmitCallback = onSubmit;
 		this.onDismissCallback = onDismiss;
 
-		// The editor sizes its scroll window from the terminal height and takes no
-		// option for it, so it gets a stand-in TUI that pins the window to
-		// COMPOSER_MAX_ROWS no matter how tall the real terminal is.
 		this.input = new Editor(
 			{
 				terminal: { rows: COMPOSER_STANDIN_ROWS, cols: 80 },
@@ -722,8 +710,6 @@ class BtwOverlay extends Container implements Focusable {
 	}
 
 	handleInput(data: string): void {
-		// ctrl+c mirrors pi's app.clear: clear the draft, and only leave on a second
-		// press inside the window. Esc stays the one-key exit.
 		if (this.keybindings.matches(data, "app.clear")) {
 			const now = Date.now();
 			if (now - this.lastClearAt < 500) {
@@ -767,10 +753,6 @@ class BtwOverlay extends Container implements Focusable {
 		const delta = Math.trunc(event.wheelDelta ?? 0);
 		if (!Number.isFinite(delta) || delta === 0) return undefined;
 		this.scroll.scrollBy(delta);
-		// The override must structurally match pi-tui's unexported dispatch
-		// result, which requires a child target; a self-target keeps the wheel
-		// result out of pi's delegated-child bookkeeping (harmless today, and
-		// the only shape the type system allows).
 		return {
 			handled: true,
 			render: true,
@@ -1188,16 +1170,12 @@ export default function (pi: ExtensionAPI) {
 
 	/**
 	 * Wire-faithful declarations for EVERY active tool of the parent, in
- * getActiveTools order with a deny-only execute, from the parent's actual
- * definitions: pi factory definitions for un-overridden built-ins (they carry
- * constrainedSampling/TypeBox fields that ToolInfo strips and the serializer
- * needs for strictness), getAllTools() replicas for extension overrides of
- * built-in names (unified-edit's "edit") and custom tools. _refreshToolRegistry lets customTools override
- * same-named built-ins, and _applyToolLoadout preserves the current
- * state.tools order (the assignment below sets the baseline), so the side
- * request's tools param stays byte-identical without running any parent
- * extension factory. MCP and other runtime-registered tools are a known
- * limitation and are skipped.
+	 * getActiveTools order with a deny-only execute, from the parent's actual
+	 * definitions: pi factory definitions for un-overridden built-ins,
+	 * getAllTools() replicas for extension overrides of built-in names
+	 * (unified-edit's "edit") and custom tools. _refreshToolRegistry lets
+	 * customTools override same-named built-ins. MCP and other runtime-registered
+	 * tools are a known limitation and are skipped.
 	 */
 	function buildSideToolDefinitions(ctx: ExtensionCommandContext): ToolDefinition[] {
 		const cwd = ctx.sessionManager.getCwd();
@@ -1612,7 +1590,6 @@ export default function (pi: ExtensionAPI) {
 			case "message_update":
 			case "message_end": {
 				// message_update carries the cumulative message — no delta work.
-				// event.message is an AgentMessage, not necessarily assistant.
 				const assistant = asAssistantMessage(event.message);
 				if (assistant) {
 					pendingAssistant = assistant;
@@ -1694,10 +1671,6 @@ export default function (pi: ExtensionAPI) {
 			capturedRequestPrompt(ctx) ??
 			(await captureForRequestPrompt(ctx, settingsManager, model)) ??
 			ctx.getSystemPrompt();
-		// Byte-identity comes from data, not runtime parity: the prompt via the
-		// guard replay, tool declarations via buildSideToolDefinitions(). No parent
-		// extension runs here — their factories would re-write shared module state
-		// (loop's captured `api`, for example) and hijack the parent's handlers.
 		const loader = new DefaultResourceLoader({
 			cwd: ctx.sessionManager.getCwd(),
 			agentDir: getAgentDir(),
@@ -1726,9 +1699,6 @@ export default function (pi: ExtensionAPI) {
 			resourceLoader: loader,
 			model,
 			thinkingLevel: pi.getThinkingLevel() as SessionThinkingLevel,
-			// The parent's active tool names: the request's tool declarations match
-			// byte-for-byte (built-ins from the shared registry, customs from the
-			// replicated definitions), and the guard denies every execution.
 			tools: pi.getActiveTools(),
 			customTools: buildSideToolDefinitions(ctx),
 		});
@@ -2124,8 +2094,7 @@ export default function (pi: ExtensionAPI) {
 				return;
 			}
 
-			// The reminder rides the question's tail: the system prompt must stay
-			// byte-identical to the parent's, so the system prompt is never touched.
+			// The reminder rides the question's tail.
 			await side.session.prompt(wrapSideQuestion(question), { source: "extension" });
 			// First statement after the prompt: the session may already be disposed,
 			// so nothing may be read from it before this check.
