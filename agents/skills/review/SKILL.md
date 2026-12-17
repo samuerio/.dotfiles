@@ -19,9 +19,9 @@ Read the user's wording for an intensity signal:
 - medium (default; no intensity signal): one `reviewer_spawn`; one
   `simplifier_spawn` without `angle`.
 - high (the user asks for a thorough, full, or careful pass, phrased in
-  their own language): one `reviewer_spawn`; five `simplifier_spawn`
+  their own language): one `reviewer_spawn`; six `simplifier_spawn`
   calls, one per `angle` (reuse, simplification, efficiency, altitude,
-  conventions).
+  conventions, comments).
 
 ## Resolve the target
 
