@@ -144,8 +144,20 @@ if [[ $(uname) == "Darwin" ]]; then
     alias no='cd ~/Dropbox/GTD/OKR && nvim ./'
 
     #zsh
-    [ -f /opt/local/share/fzf/shell/key-bindings.zsh ] && source /opt/local/share/fzf/shell/key-bindings.zsh
-    [ -f /opt/local/share/fzf/shell/completion.zsh ] && source /opt/local/share/fzf/shell/completion.zsh
+    # fzf shell integration: pick the shell dir of this machine's package manager.
+    # /opt/homebrew/opt/fzf/shell   Homebrew (Apple Silicon)
+    # /usr/local/opt/fzf/shell      Homebrew (Intel)
+    # /opt/local/share/fzf/shell    MacPorts
+    for fzf_shell in \
+        /opt/homebrew/opt/fzf/shell \
+        /usr/local/opt/fzf/shell \
+        /opt/local/share/fzf/shell; do
+        if [[ -r "$fzf_shell/key-bindings.zsh" ]]; then
+            source "$fzf_shell/key-bindings.zsh"
+            [[ -r "$fzf_shell/completion.zsh" ]] && source "$fzf_shell/completion.zsh"
+            break
+        fi
+    done
 
     #zsh-syntax-highlighting
     [ -f ~/.oh-my-zsh/custom/plugins/zsh-syntax-highlighting/zsh-syntax-highlighting.zsh ] && \
