@@ -189,3 +189,83 @@ test("a successful extraction reaches the Q&A stage and sends the answers", asyn
         `the submitted answers must reach sendMessage: ${sent[0].content}`,
     );
 });
+
+// Malformed extraction payloads: the worker is an untrusted producer, so a null
+// element or a non-string question must be a Bad response rather than a crash in
+// render() or a "Q: undefined" line reaching the user.
+test("a null question element fails as a Bad response, never as a crash", async () => {
+    const { notices, sent } = await runAnswer(async () =>
+        assistantMessage('{"questions":[null]}', "stop"),
+    );
+
+    assert.equal(notices.length, 1);
+    assert.equal(notices[0].level, "error");
+    assert.ok(
+        notices[0].message.startsWith("Extraction failed: Bad response"),
+        `a malformed question must be reported as Bad response: ${notices[0].message}`,
+    );
+    assert.equal(sent.length, 0, "no answers are sent for a malformed extraction");
+});
+
+test("a question without a question string fails as a Bad response", async () => {
+    const { notices, sent } = await runAnswer(async () =>
+        assistantMessage('{"questions":[{"context":"only context"}]}', "stop"),
+    );
+
+    assert.equal(notices.length, 1);
+    assert.ok(
+        notices[0].message.startsWith("Extraction failed: Bad response"),
+        `a missing question string must be reported as Bad response: ${notices[0].message}`,
+    );
+    assert.equal(sent.length, 0);
+});
+
+test("a non-string context fails as a Bad response", async () => {
+    const { notices, sent } = await runAnswer(async () =>
+        assistantMessage('{"questions":[{"question":"Which?","context":5}]}', "stop"),
+    );
+
+    assert.equal(notices.length, 1);
+    assert.ok(
+        notices[0].message.startsWith("Extraction failed: Bad response"),
+        `a non-string context must be reported as Bad response: ${notices[0].message}`,
+    );
+    assert.equal(sent.length, 0);
+});
+
+test("a null context is treated as absent, so the extraction still succeeds", async () => {
+    const { notices, sent } = await runAnswer(async () =>
+        assistantMessage('{"questions":[{"question":"Which?","context":null}]}', "stop"),
+    );
+
+    // The Q&A stage is stubbed by the harness, so success is observed through
+    // the notices and the sent message rather than the rendered answer text.
+    assert.deepEqual(
+        notices.filter((notice) => notice.level === "error"),
+        [],
+        `a null context must not fail the extraction: ${JSON.stringify(notices)}`,
+    );
+    assert.equal(sent.length, 1, "the extraction must still reach sendMessage");
+    assert.equal(sent[0].customType, "answers");
+});
+
+// The parser delegates fence stripping to extractJsonObject (lib/worker.ts),
+// which also rescues JSON that a model wrapped in prose without a code fence.
+// This test pins that wider tolerance: the old local regex required either a
+// fence or a response that was nothing but JSON.
+test("JSON wrapped in prose without a fence still extracts", async () => {
+    const { notices, sent } = await runAnswer(async () =>
+        assistantMessage(
+            'Sure, here are the questions:\n{"questions":[{"question":"Which database?"}]}\nLet me know if that helps.',
+            "stop",
+        ),
+    );
+
+    assert.deepEqual(
+        notices.filter((notice) => notice.level === "error"),
+        [],
+        `prose-wrapped JSON must parse: ${JSON.stringify(notices)}`,
+    );
+    assert.equal(sent.length, 1, "the extraction must reach sendMessage");
+    assert.equal(sent[0].customType, "answers");
+});

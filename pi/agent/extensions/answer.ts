@@ -16,11 +16,17 @@ import type {
     ExtensionContext,
 } from "@earendil-works/pi-coding-agent";
 import { BorderedLoader } from "@earendil-works/pi-coding-agent";
-import { extractText, resolveWorkerModel, workerComplete } from "./lib/worker.ts";
+import {
+    extractJsonObject,
+    extractText,
+    resolveWorkerModel,
+    workerComplete,
+} from "./lib/worker.ts";
 import {
     type Component,
     Editor,
     type EditorTheme,
+    type Focusable,
     Key,
     matchesKey,
     truncateToWidth,
@@ -78,26 +84,47 @@ Example output:
 }`;
 
 /**
- * Parse the JSON response from the LLM
+ * Parse the JSON response from the LLM.
+ *
+ * Fence stripping and JSON.parse live in extractJsonObject (lib/worker.ts),
+ * shared with the other one-shot worker callers. What stays here is the shape:
+ * the worker is an untrusted producer, so every question is validated and
+ * rebuilt: a null element would crash render() on q.question, and a missing
+ * question string would reach the user as "Q: undefined". Anything malformed
+ * returns null, which the caller reports as a Bad response. extractJsonObject
+ * never throws, so there is no catch here.
  */
 function parseExtractionResult(text: string): ExtractionResult | null {
-    // The model may wrap its JSON in a markdown code block.
-    const match = text.match(/```(?:json)?\s*([\s\S]*?)```/);
-    const jsonText = match ? match[1].trim() : text;
-    try {
-        const parsed = JSON.parse(jsonText);
-        return parsed && Array.isArray(parsed.questions)
-            ? (parsed as ExtractionResult)
-            : null;
-    } catch {
-        return null;
+    const parsed = extractJsonObject(text);
+    if (typeof parsed !== "object" || parsed === null) return null;
+
+    const { questions: rawQuestions } = parsed as { questions?: unknown };
+    if (!Array.isArray(rawQuestions)) return null;
+
+    const questions: ExtractedQuestion[] = [];
+    for (const item of rawQuestions) {
+        if (typeof item !== "object" || item === null) return null;
+        const { question, context } = item as {
+            question?: unknown;
+            context?: unknown;
+        };
+        if (typeof question !== "string") return null;
+        // null is as good as absent: the renderer already treated a falsy
+        // context as none, so normalizing it keeps that behavior.
+        if (context === undefined || context === null) {
+            questions.push({ question });
+            continue;
+        }
+        if (typeof context !== "string") return null;
+        questions.push({ question, context });
     }
+    return { questions };
 }
 
 /**
  * Interactive Q&A component for answering extracted questions
  */
-class QnAComponent implements Component {
+class QnAComponent implements Component, Focusable {
     private questions: ExtractedQuestion[];
     private answers: string[];
     private currentIndex: number = 0;
@@ -149,8 +176,20 @@ class QnAComponent implements Component {
         };
     }
 
+    // Focusable: forward focus to the inner editor so it emits the hardware
+    // cursor marker (IME candidate window placement). Cached lines were
+    // rendered without that marker, so a focus change must drop them.
+    get focused(): boolean {
+        return this.editor.focused;
+    }
+
+    set focused(value: boolean) {
+        this.editor.focused = value;
+        this.invalidate();
+    }
+
     private saveCurrentAnswer(): void {
-        this.answers[this.currentIndex] = this.editor.getText();
+        this.answers[this.currentIndex] = this.editor.getExpandedText();
     }
 
     private navigateTo(index: number): void {
