@@ -1,9 +1,9 @@
 ---
-name: show-how-would-do
+name: show-how-would-you-do
 description: Show how you would implement or approach a task, using the show-me SKILL's visual methods. Writes a markdown document (default .pi/show/<slug>.md) and presents it with the show_markdown tool.
 ---
 
-# Show How Would Do
+# Show How Would You Do
 
 Show how you would do it with the show-me SKILL.
 If anything needs clarification, just ask me directly, and wait for my answer before writing the document.
